@@ -1,0 +1,85 @@
+# Nature Cam configuration
+# Run: ./naturecam --config config.yaml
+
+# --- Multi-camera setup (preferred) -----------------------------------------
+#
+# Each entry in cameras: gets its own independent motion-detect loop.
+# CSI and USB cameras run fully in parallel — no shared lock.
+# The name is embedded in output filenames:
+#   20260330_143512_garden_photo.jpg
+#
+cameras:
+  - name: "garden"           # CSI camera watching the garden / bird feeder
+    model: "hq"              # hq | module2 | module3 | module3wide | arducam64mp | arducam16mp
+    backend: "libcamera"
+    index: 0                 # --camera 0 (use 1 for second CSI slot)
+    preview_width: 640
+    preview_height: 480
+    framerate: 5
+    preview_quality: 50
+    capture_width: 0         # 0 = model max (4056 for hq)
+    capture_height: 0
+    video_width: 1920
+    video_height: 1080
+    zoom: 1.0
+    # Per-camera overrides (uncomment to override the global defaults below):
+    # sensitivity: 6.0
+    # cooldown_secs: 15
+    # capture_mode: "photo"
+
+  - name: "feeder"           # USB webcam watching the bird feeder up close
+    model: "usb"
+    backend: "v4l2"
+    device: "/dev/video0"    # check: ls /dev/video*
+    preview_width: 640
+    preview_height: 480
+    framerate: 5
+    preview_quality: 50
+    capture_width: 1920
+    capture_height: 1080
+    video_width: 1920
+    video_height: 1080
+    zoom: 1.0
+
+# --- Single-camera backward-compat ------------------------------------------
+#
+# If you only have one camera, you can use the old "camera:" format instead
+# of a "cameras:" list. It will be auto-migrated to a single entry named "cam0".
+#
+# camera:
+#   model: "hq"
+#   backend: "libcamera"
+#   index: 0
+#   preview_width: 640
+#   preview_height: 480
+#   framerate: 5
+#   zoom: 1.0
+
+# --- Global defaults --------------------------------------------------------
+#
+# These apply to all cameras unless overridden per-camera.
+
+output_dir: "./captures"
+
+# capture_mode: photo | video | both
+capture_mode: "both"
+
+# sensitivity: mean Y-plane pixel diff threshold (0–255).
+# Lower = more sensitive. Start at 8, raise if wind/shadows cause false triggers.
+sensitivity: 8.0
+
+# cooldown_secs: minimum seconds between captures per camera.
+cooldown_secs: 10
+
+# video_duration_secs: clip length when capture_mode is video or both.
+# Requires ffmpeg for .mp4 output; falls back to .h264 if not installed.
+video_duration_secs: 10
+
+# http_addr: web gallery address. Access from: http://<pi-ip>:8080
+http_addr: ":8080"
+
+# log_level: debug | info | warn | error
+log_level: "info"
+
+# log_format: text (human-readable) | json (for log aggregators)
+log_format: "text"
