@@ -1,12 +1,15 @@
 package camera
 
 import (
+	"context"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"strings"
 	"sync"
+	"syscall"
 
 	"naturecam/internal/config"
 )
@@ -183,10 +186,14 @@ type VideoOptions struct {
 
 // CaptureStill captures a single JPEG image using the configured backend.
 func CaptureStill(cfg *config.Config, opts StillOptions) error {
-	if cfg.Camera.Backend == config.BackendV4L2 {
+	switch cfg.Camera.Backend {
+	case config.BackendV4L2:
 		return captureStillV4L2(cfg, opts)
+	case config.BackendMJPEG:
+		return captureStillMJPEG(cfg, opts)
+	default:
+		return captureStillLibcamera(cfg, opts)
 	}
-	return captureStillLibcamera(cfg, opts)
 }
 
 func captureStillLibcamera(cfg *config.Config, opts StillOptions) error {
@@ -224,10 +231,14 @@ func captureStillV4L2(cfg *config.Config, opts StillOptions) error {
 // CaptureVideo records a video clip using the configured backend.
 // Returns the path to the final output file (may differ when H264→MP4 conversion occurs).
 func CaptureVideo(cfg *config.Config, opts VideoOptions) (string, error) {
-	if cfg.Camera.Backend == config.BackendV4L2 {
+	switch cfg.Camera.Backend {
+	case config.BackendV4L2:
 		return captureVideoV4L2(cfg, opts)
+	case config.BackendMJPEG:
+		return captureVideoMJPEG(cfg, opts)
+	default:
+		return captureVideoLibcamera(cfg, opts)
 	}
-	return captureVideoLibcamera(cfg, opts)
 }
 
 func captureVideoLibcamera(cfg *config.Config, opts VideoOptions) (string, error) {
@@ -276,17 +287,65 @@ func captureVideoV4L2(cfg *config.Config, opts VideoOptions) (string, error) {
 	return opts.OutputPath, runCmd("ffmpeg", args...)
 }
 
-// StartPreviewStream starts a low-framerate MJPEG stream for motion detection.
-// The returned cmd is not associated with a context — call SIGTERM on cmd.Process
-// to terminate it gracefully.
-func StartPreviewStream(cfg *config.Config, zoom float64, controls config.ImageControls) (*exec.Cmd, io.ReadCloser, error) {
-	if cfg.Camera.Backend == config.BackendV4L2 {
-		return startPreviewV4L2(cfg, zoom, controls)
+func captureStillMJPEG(cfg *config.Config, opts StillOptions) error {
+	args := []string{
+		"-loglevel", "error",
+		"-i", cfg.Camera.URL,
+		"-frames:v", "1",
 	}
-	return startPreviewLibcamera(cfg, zoom, controls)
+	if vf := combineVFFilters(ffmpegZoomFilter(opts.Zoom, opts.Width, opts.Height), ffmpegControlsFilter(opts.Controls)); vf != "" {
+		args = append(args, "-vf", vf)
+	}
+	args = append(args, "-y", opts.OutputPath)
+	return runCmd("ffmpeg", args...)
 }
 
-func startPreviewLibcamera(cfg *config.Config, zoom float64, controls config.ImageControls) (*exec.Cmd, io.ReadCloser, error) {
+func captureVideoMJPEG(cfg *config.Config, opts VideoOptions) (string, error) {
+	args := []string{
+		"-loglevel", "error",
+		"-i", cfg.Camera.URL,
+		"-t", fmt.Sprintf("%d", opts.DurationSecs),
+		"-c:v", "libx264",
+		"-preset", "fast",
+	}
+	if vf := combineVFFilters(ffmpegZoomFilter(opts.Zoom, opts.Width, opts.Height), ffmpegControlsFilter(opts.Controls)); vf != "" {
+		args = append(args, "-vf", vf)
+	}
+	args = append(args, "-y", opts.OutputPath)
+	return opts.OutputPath, runCmd("ffmpeg", args...)
+}
+
+// PreviewStream wraps an active preview stream regardless of backend.
+// Call Stop() to shut it down; Pipe() returns the MJPEG byte stream.
+type PreviewStream struct {
+	pipe    io.ReadCloser
+	cleanup func() // backend-specific teardown (SIGTERM+Wait or HTTP cancel)
+}
+
+// Pipe returns the MJPEG byte stream for reading.
+func (ps *PreviewStream) Pipe() io.ReadCloser { return ps.pipe }
+
+// Stop shuts down the preview stream.
+func (ps *PreviewStream) Stop() {
+	if ps.cleanup != nil {
+		ps.cleanup()
+	}
+	ps.pipe.Close()
+}
+
+// StartPreviewStream starts a low-framerate MJPEG stream for motion detection.
+func StartPreviewStream(cfg *config.Config, zoom float64, controls config.ImageControls) (*PreviewStream, error) {
+	switch cfg.Camera.Backend {
+	case config.BackendV4L2:
+		return startPreviewV4L2(cfg, zoom, controls)
+	case config.BackendMJPEG:
+		return startPreviewMJPEG(cfg)
+	default:
+		return startPreviewLibcamera(cfg, zoom, controls)
+	}
+}
+
+func startPreviewLibcamera(cfg *config.Config, zoom float64, controls config.ImageControls) (*PreviewStream, error) {
 	args := []string{
 		"--camera", fmt.Sprintf("%d", cfg.Camera.Index),
 		"--codec", "mjpeg",
@@ -303,7 +362,7 @@ func startPreviewLibcamera(cfg *config.Config, zoom float64, controls config.Ima
 	return startStreamCmd("rpicam-vid", args...)
 }
 
-func startPreviewV4L2(cfg *config.Config, zoom float64, controls config.ImageControls) (*exec.Cmd, io.ReadCloser, error) {
+func startPreviewV4L2(cfg *config.Config, zoom float64, controls config.ImageControls) (*PreviewStream, error) {
 	args := []string{
 		"-loglevel", "error",
 		"-f", "v4l2",
@@ -325,17 +384,48 @@ func startPreviewV4L2(cfg *config.Config, zoom float64, controls config.ImageCon
 	return startStreamCmd("ffmpeg", args...)
 }
 
-func startStreamCmd(name string, args ...string) (*exec.Cmd, io.ReadCloser, error) {
+func startPreviewMJPEG(cfg *config.Config) (*PreviewStream, error) {
+	ctx, cancel := context.WithCancel(context.Background())
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, cfg.Camera.URL, nil)
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("mjpeg preview request: %w", err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("mjpeg preview connect: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		cancel()
+		return nil, fmt.Errorf("mjpeg preview: server returned %s", resp.Status)
+	}
+	return &PreviewStream{
+		pipe:    resp.Body,
+		cleanup: cancel,
+	}, nil
+}
+
+func startStreamCmd(name string, args ...string) (*PreviewStream, error) {
 	cmd := exec.Command(name, args...)
 	pipe, err := cmd.StdoutPipe()
 	if err != nil {
-		return nil, nil, fmt.Errorf("stdout pipe: %w", err)
+		return nil, fmt.Errorf("stdout pipe: %w", err)
 	}
 	cmd.Stderr = nil
 	if err := cmd.Start(); err != nil {
-		return nil, nil, fmt.Errorf("start %s: %w", name, err)
+		return nil, fmt.Errorf("start %s: %w", name, err)
 	}
-	return cmd, pipe, nil
+	return &PreviewStream{
+		pipe: pipe,
+		cleanup: func() {
+			if cmd.Process != nil {
+				cmd.Process.Signal(syscall.SIGTERM)
+			}
+			cmd.Wait()
+		},
+	}, nil
 }
 
 func runCmd(name string, args ...string) error {

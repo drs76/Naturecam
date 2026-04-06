@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"naturecam/internal/camera"
@@ -27,6 +26,8 @@ const (
 	stopReasonPipeEOF                  // preview pipe closed unexpectedly
 	stopReasonManualCapture             // manual snapshot requested via API
 	stopReasonTimed                     // timed interval elapsed
+	stopReasonDisabled                  // camera toggled off at runtime
+	stopReasonSchedule                  // outside operating schedule
 )
 
 // FrameBroadcaster fans out preview frames to HTTP streaming subscribers.
@@ -77,8 +78,11 @@ type Orchestrator struct {
 	zoomBits         atomic.Uint64                    // float64 stored as bit pattern
 	timerStartAt     atomic.Int64                     // unix nano when current timed interval started; 0 if not running
 	controls         atomic.Pointer[config.ImageControls]
+	enabled          atomic.Bool
+	schedule         *config.ScheduleWindow // nil = no schedule (always active)
 	restartPreviewCh chan struct{}
 	snapshotCh       chan struct{}
+	disableCh        chan struct{} // buffered 1; pulsed to interrupt processFrames when disabled
 	broadcaster      *FrameBroadcaster
 }
 
@@ -93,7 +97,14 @@ func NewOrchestrator(cfg *config.Config, cameraName string, camLock *camera.Came
 		logger:           logger.With("camera", cameraName),
 		restartPreviewCh: make(chan struct{}, 1),
 		snapshotCh:       make(chan struct{}, 1),
+		disableCh:        make(chan struct{}, 1),
 		broadcaster:      newFrameBroadcaster(),
+	}
+	o.enabled.Store(true)
+	if sw, ok, err := config.ParseSchedule(cfg.Camera.Schedule); ok {
+		o.schedule = &sw
+	} else if err != nil {
+		logger.Warn("invalid schedule; ignoring", "camera", cameraName, "err", err)
 	}
 	o.zoomBits.Store(math.Float64bits(cfg.Camera.Zoom))
 	ic := cfg.Camera.Controls
@@ -186,9 +197,57 @@ func (o *Orchestrator) TriggerCapture() error {
 	return nil
 }
 
+// IsEnabled reports whether the camera is currently active.
+func (o *Orchestrator) IsEnabled() bool { return o.enabled.Load() }
+
+// inSchedule reports whether the current time is within the camera's operating schedule.
+// Returns true when no schedule is configured.
+func (o *Orchestrator) inSchedule() bool {
+	if o.schedule == nil {
+		return true
+	}
+	return o.schedule.Active(time.Now())
+}
+
+// Schedule returns the raw schedule string (empty if none).
+func (o *Orchestrator) Schedule() string { return o.cfg.Camera.Schedule }
+
+// SetEnabled enables or disables the camera at runtime.
+// Disabling stops the preview stream immediately; enabling restarts it.
+func (o *Orchestrator) SetEnabled(v bool) {
+	o.enabled.Store(v)
+	if !v {
+		select {
+		case o.disableCh <- struct{}{}:
+		default:
+		}
+	} else {
+		select {
+		case o.restartPreviewCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
 // Run starts the main event loop. Blocks until ctx is cancelled.
 func (o *Orchestrator) Run(ctx context.Context) error {
 	for ctx.Err() == nil {
+		if !o.enabled.Load() {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(200 * time.Millisecond):
+			}
+			continue
+		}
+		if !o.inSchedule() {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(time.Minute):
+			}
+			continue
+		}
 		if err := o.runPreviewCycle(ctx); err != nil {
 			o.logger.Error("preview cycle error", "err", err)
 			select {
@@ -208,7 +267,7 @@ func (o *Orchestrator) runPreviewCycle(ctx context.Context) error {
 	controls := o.GetControls()
 	o.logger.Info("starting preview stream", "zoom", zoom, "backend", o.cfg.Camera.Backend)
 
-	cmd, pipe, err := camera.StartPreviewStream(o.cfg, zoom, controls)
+	stream, err := camera.StartPreviewStream(o.cfg, zoom, controls)
 	if err != nil {
 		return fmt.Errorf("start preview: %w", err)
 	}
@@ -219,18 +278,14 @@ func (o *Orchestrator) runPreviewCycle(ctx context.Context) error {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		o.pumpFrames(pumpCtx, pipe, frameCh)
+		o.pumpFrames(pumpCtx, stream.Pipe(), frameCh)
 	}()
 
 	reason := o.processFrames(ctx, frameCh)
 
-	// Stop the preview subprocess.
+	// Stop the preview stream.
 	pumpCancel()
-	if cmd.Process != nil {
-		cmd.Process.Signal(syscall.SIGTERM)
-	}
-	cmd.Wait()
-	pipe.Close()
+	stream.Stop()
 	wg.Wait()
 
 	// Drain any queued events and reset detector state to avoid false positives
@@ -239,6 +294,17 @@ func (o *Orchestrator) runPreviewCycle(ctx context.Context) error {
 		<-o.detector.Events
 	}
 	o.detector.Reset()
+
+	// V4L2 kernel drivers can take a moment to fully release the device after
+	// the preview process exits. Without this delay, VIDIOC_STREAMON fails with
+	// "Protocol error" when the capture command opens the same device immediately.
+	if o.cfg.Camera.Backend == config.BackendV4L2 {
+		select {
+		case <-time.After(300 * time.Millisecond):
+		case <-ctx.Done():
+			return nil
+		}
+	}
 
 	switch reason {
 	case stopReasonContext:
@@ -253,6 +319,10 @@ func (o *Orchestrator) runPreviewCycle(ctx context.Context) error {
 		o.handleCapture(ctx)
 	case stopReasonZoom:
 		// Preview will restart with the new zoom on the next cycle.
+	case stopReasonDisabled:
+		o.logger.Info("camera disabled; pausing")
+	case stopReasonSchedule:
+		o.logger.Info("outside operating schedule; pausing")
 	case stopReasonPipeEOF:
 		o.logger.Warn("preview stream closed unexpectedly; restarting")
 		select {
@@ -294,10 +364,23 @@ func (o *Orchestrator) processFrames(ctx context.Context, frameCh <-chan []byte)
 		defer ticker.Stop()
 		tickC = ticker.C
 	}
+	// Check schedule every minute so the preview stops promptly when the window closes.
+	var schedC <-chan time.Time
+	if o.schedule != nil {
+		sched := time.NewTicker(time.Minute)
+		defer sched.Stop()
+		schedC = sched.C
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return stopReasonContext
+		case <-o.disableCh:
+			return stopReasonDisabled
+		case <-schedC:
+			if !o.inSchedule() {
+				return stopReasonSchedule
+			}
 		case <-o.restartPreviewCh:
 			return stopReasonZoom
 		case <-o.snapshotCh:

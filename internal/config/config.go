@@ -4,6 +4,9 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"strconv"
+	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -45,7 +48,64 @@ type Backend string
 const (
 	BackendLibcamera Backend = "libcamera"
 	BackendV4L2      Backend = "v4l2"
+	BackendMJPEG     Backend = "mjpeg" // remote HTTP MJPEG stream (e.g. go2rtc)
 )
+
+// ScheduleWindow holds a parsed active time range within a day.
+type ScheduleWindow struct {
+	Start int // minutes from midnight (start of active period)
+	End   int // minutes from midnight (end of active period)
+}
+
+// Active reports whether the window is active at time t.
+// Windows where End <= Start span midnight (e.g. 21:00–06:00).
+func (sw ScheduleWindow) Active(t time.Time) bool {
+	now := t.Hour()*60 + t.Minute()
+	if sw.End <= sw.Start {
+		return now >= sw.Start || now < sw.End
+	}
+	return now >= sw.Start && now < sw.End
+}
+
+// ParseSchedule parses a "HH:MM-HH:MM" schedule string.
+// Returns (window, true, nil) on success, or (zero, false, nil) for an empty string.
+func ParseSchedule(s string) (ScheduleWindow, bool, error) {
+	if s == "" {
+		return ScheduleWindow{}, false, nil
+	}
+	parts := strings.SplitN(s, "-", 2)
+	if len(parts) != 2 {
+		return ScheduleWindow{}, false, fmt.Errorf("schedule %q: expected HH:MM-HH:MM", s)
+	}
+	start, err := parseHHMM(strings.TrimSpace(parts[0]))
+	if err != nil {
+		return ScheduleWindow{}, false, fmt.Errorf("schedule start: %w", err)
+	}
+	end, err := parseHHMM(strings.TrimSpace(parts[1]))
+	if err != nil {
+		return ScheduleWindow{}, false, fmt.Errorf("schedule end: %w", err)
+	}
+	if start == end {
+		return ScheduleWindow{}, false, fmt.Errorf("schedule %q: start and end must differ", s)
+	}
+	return ScheduleWindow{Start: start, End: end}, true, nil
+}
+
+func parseHHMM(s string) (int, error) {
+	p := strings.SplitN(s, ":", 2)
+	if len(p) != 2 {
+		return 0, fmt.Errorf("expected HH:MM, got %q", s)
+	}
+	h, err := strconv.Atoi(p[0])
+	if err != nil || h < 0 || h > 23 {
+		return 0, fmt.Errorf("invalid hour in %q", s)
+	}
+	m, err := strconv.Atoi(p[1])
+	if err != nil || m < 0 || m > 59 {
+		return 0, fmt.Errorf("invalid minute in %q", s)
+	}
+	return h*60 + m, nil
+}
 
 var validName = regexp.MustCompile(`^[a-z0-9_-]+$`)
 
@@ -61,6 +121,16 @@ type CameraConfig struct {
 
 	// Device is the V4L2 device path used by the v4l2 backend.
 	Device string `yaml:"device"`
+
+	// URL is the HTTP MJPEG stream URL used by the mjpeg backend.
+	// Example: http://pi-zero:1984/api/stream.mjpeg?src=camera1
+	URL string `yaml:"url"`
+
+	// Schedule limits when this camera is active.
+	// Format: "HH:MM-HH:MM" in 24-hour local time.
+	// Ranges that cross midnight are supported: "21:00-06:00" means 9 pm to 6 am.
+	// Empty (default) means always active.
+	Schedule string `yaml:"schedule"`
 
 	// Index is the libcamera camera index passed via --camera <n>.
 	// Use 1 for a second CSI camera on a dual-camera setup.
@@ -93,6 +163,10 @@ type CameraEntry struct {
 	Name         string `yaml:"name"` // used in filenames and the web UI
 	CameraConfig `yaml:",inline"`
 
+	// Enabled controls whether this camera runs on startup. nil or true = enabled.
+	// Can be toggled at runtime via the web UI without restarting.
+	Enabled *bool `yaml:"enabled"`
+
 	// Per-camera overrides. Zero value means "use global default".
 	Sensitivity          float64     `yaml:"sensitivity"`
 	CooldownSecs         int         `yaml:"cooldown_secs"`
@@ -100,6 +174,11 @@ type CameraEntry struct {
 	CaptureMode          CaptureMode `yaml:"capture_mode"`
 	TriggerMode          TriggerMode `yaml:"trigger_mode"`
 	CaptureIntervalSecs  int         `yaml:"capture_interval_secs"`
+}
+
+// IsEnabled returns true if this camera entry is enabled (default when unset).
+func (e CameraEntry) IsEnabled() bool {
+	return e.Enabled == nil || *e.Enabled
 }
 
 // DisplayName returns a human-readable label for the web UI.
@@ -162,6 +241,11 @@ func Load(path string) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read config: %w", err)
 	}
+	return LoadBytes(data)
+}
+
+// LoadBytes parses a Config from raw YAML bytes.
+func LoadBytes(data []byte) (*Config, error) {
 	var cfg Config
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
@@ -286,8 +370,12 @@ func (c *Config) Validate() error {
 		}
 		switch e.Backend {
 		case BackendLibcamera, BackendV4L2:
+		case BackendMJPEG:
+			if e.URL == "" {
+				return fmt.Errorf("camera %q: backend mjpeg requires a url", e.Name)
+			}
 		default:
-			return fmt.Errorf("camera %q: backend must be libcamera or v4l2", e.Name)
+			return fmt.Errorf("camera %q: backend must be libcamera, v4l2, or mjpeg", e.Name)
 		}
 		if e.CaptureMode != "" {
 			switch e.CaptureMode {
@@ -305,6 +393,9 @@ func (c *Config) Validate() error {
 		}
 		if e.CaptureIntervalSecs < 0 {
 			return fmt.Errorf("camera %q: capture_interval_secs must be >= 1", e.Name)
+		}
+		if _, _, err := ParseSchedule(e.Schedule); err != nil {
+			return fmt.Errorf("camera %q: %w", e.Name, err)
 		}
 	}
 	return nil

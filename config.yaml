@@ -13,6 +13,7 @@ cameras:
     model: "hq"              # hq | module2 | module3 | module3wide | arducam64mp | arducam16mp
     backend: "libcamera"
     index: 0                 # --camera 0 (use 1 for second CSI slot)
+    schedule: "05:30-20:00"   # daytime — 5:30 am to 8 pm
     preview_width: 640
     preview_height: 480
     framerate: 5
@@ -33,15 +34,26 @@ cameras:
     model: "usb"
     backend: "v4l2"
     device: "/dev/v4l/by-id/usb-Sonix_Technology_Co.__Ltd._USB_2.0_Camera_SN0001-video-index0"
+    schedule: "05:30-20:00"   # daytime — 5:30 am to 8 pm
     preview_width: 640
     preview_height: 480
     framerate: 5
     preview_quality: 50
-    capture_width: 1920
-    capture_height: 1080
-    video_width: 1920
-    video_height: 1080
+    capture_width: 1280
+    capture_height: 720
+    video_width: 1280
+    video_height: 720
     zoom: 1.0
+    sensitivity: 9.0
+
+  #- name: "pizero"
+  #  model: "usb"
+  #  backend: "mjpeg"
+  #  url: "http://pi-zero:1984/api/stream.mjpeg?src=camera1"
+  #  framerate: 5
+  #  preview_width: 640
+  #  preview_height: 480
+  #  zoom: 1.0  
 
 # --- Single-camera backward-compat ------------------------------------------
 #
@@ -80,7 +92,7 @@ capture_interval_secs: 60
 # sensitivity: mean Y-plane pixel diff threshold (0–255).
 # Lower = more sensitive. Start at 8, raise if wind/shadows cause false triggers.
 # Only used when trigger_mode is motion.
-sensitivity: 8.0
+sensitivity: 10.0
 
 # cooldown_secs: minimum seconds between captures per camera.
 # Only used when trigger_mode is motion.

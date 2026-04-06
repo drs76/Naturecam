@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"html/template"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -29,6 +30,9 @@ type CameraController interface {
 	TimeUntilCapture() (time.Duration, bool)
 	GetControls() config.ImageControls
 	SetControls(config.ImageControls)
+	IsEnabled() bool
+	SetEnabled(bool)
+	Schedule() string
 }
 
 // CaptureInfo describes a single capture file for the JSON API.
@@ -52,19 +56,26 @@ type CameraStatus struct {
 	TriggerMode         string  `json:"trigger_mode"`
 	CaptureIntervalSecs int     `json:"capture_interval_secs"`
 	NextCaptureSecs     float64 `json:"next_capture_secs"` // -1 if not timed or timer not running
+	Enabled             bool    `json:"enabled"`
+	Schedule            string  `json:"schedule"`      // empty = no schedule
+	ScheduleActive      bool    `json:"schedule_active"` // true if currently within schedule window
 }
 
 // Server serves the web gallery and REST API.
 type Server struct {
-	cfg     *config.Config
-	logger  *slog.Logger
-	cameras map[string]CameraController // keyed by camera name
-	mux     *http.ServeMux
+	cfg        *config.Config
+	configPath string
+	logger     *slog.Logger
+	cameras    map[string]CameraController // keyed by camera name
+	mux        *http.ServeMux
+	reloadCh   chan<- struct{} // send to trigger an in-process config reload
 }
 
 // New creates a Server. cameras maps camera names to their CameraControllers.
-func New(cfg *config.Config, logger *slog.Logger, cameras map[string]CameraController) *Server {
-	s := &Server{cfg: cfg, logger: logger, cameras: cameras, mux: http.NewServeMux()}
+// configPath is the path to the YAML config file, used by the config editor.
+// reloadCh is signalled when the config editor saves a valid config.
+func New(cfg *config.Config, configPath string, logger *slog.Logger, cameras map[string]CameraController, reloadCh chan<- struct{}) *Server {
+	s := &Server{cfg: cfg, configPath: configPath, logger: logger, cameras: cameras, mux: http.NewServeMux(), reloadCh: reloadCh}
 	s.registerRoutes()
 	return s
 }
@@ -104,7 +115,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/snapshot", s.handleAPISnapshot)
 	s.mux.HandleFunc("/api/controls", s.handleAPIControls)
 	s.mux.HandleFunc("/api/delete", s.handleAPIDelete)
+	s.mux.HandleFunc("/api/cameras/enable", s.handleAPIEnable)
+	s.mux.HandleFunc("/api/config", s.handleAPIConfig)
 	s.mux.HandleFunc("/manage", s.handleManage)
+	s.mux.HandleFunc("/config", s.handleConfigEditor)
 	s.mux.HandleFunc("/health", s.handleHealth)
 }
 
@@ -183,8 +197,18 @@ func (s *Server) cameraStatuses() []CameraStatus {
 		camCfg := s.cfg.ForCamera(e)
 		zoom := 1.0
 		nextCaptureSecs := -1.0
+		enabled := true
+		var schedule string
+		scheduleActive := true
 		if cc, ok := s.cameras[e.Name]; ok {
 			zoom = cc.GetZoom()
+			enabled = cc.IsEnabled()
+			schedule = cc.Schedule()
+			if schedule != "" {
+				if sw, ok, _ := config.ParseSchedule(schedule); ok {
+					scheduleActive = sw.Active(time.Now())
+				}
+			}
 			if d, ok := cc.TimeUntilCapture(); ok {
 				nextCaptureSecs = d.Seconds()
 			}
@@ -202,6 +226,9 @@ func (s *Server) cameraStatuses() []CameraStatus {
 			TriggerMode:         string(camCfg.TriggerMode),
 			CaptureIntervalSecs: camCfg.CaptureIntervalSecs,
 			NextCaptureSecs:     nextCaptureSecs,
+			Enabled:             enabled,
+			Schedule:            schedule,
+			ScheduleActive:      scheduleActive,
 		})
 	}
 	return out
@@ -565,6 +592,90 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
 }
 
+func (s *Server) handleAPIEnable(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var body struct {
+		Camera  string `json:"camera"`
+		Enabled bool   `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, "invalid JSON", http.StatusBadRequest)
+		return
+	}
+	cc, ok := s.cameras[body.Camera]
+	if !ok {
+		http.Error(w, "unknown camera: "+body.Camera, http.StatusNotFound)
+		return
+	}
+	cc.SetEnabled(body.Enabled)
+	s.logger.Info("camera enabled state changed", "camera", body.Camera, "enabled", body.Enabled)
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"camera": body.Camera, "enabled": body.Enabled})
+}
+
+func (s *Server) handleConfigEditor(w http.ResponseWriter, r *http.Request) {
+	raw, err := os.ReadFile(s.configPath)
+	if err != nil {
+		http.Error(w, "cannot read config: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	data := struct{ Content string }{Content: string(raw)}
+	t := template.Must(template.New("config").Parse(configEditorHTML))
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if err := t.Execute(w, data); err != nil {
+		s.logger.Error("render config editor", "err", err)
+	}
+}
+
+func (s *Server) handleAPIConfig(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		raw, err := os.ReadFile(s.configPath)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Write(raw)
+
+	case http.MethodPost:
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, "read body: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		// Validate: parse + apply defaults + validate constraints.
+		cfg, err := config.LoadBytes(raw)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+			return
+		}
+		if err := cfg.Validate(); err != nil {
+			http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+			return
+		}
+		if err := os.WriteFile(s.configPath, raw, 0644); err != nil {
+			http.Error(w, "write config: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		s.logger.Info("config updated via web editor; reloading")
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Connection", "close")
+		json.NewEncoder(w).Encode(map[string]string{"status": "reloading"})
+		select {
+		case s.reloadCh <- struct{}{}:
+		default:
+		}
+
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+
 // formatSize returns a human-readable file size string.
 func formatSize(b int64) string {
 	const unit = 1024
@@ -603,6 +714,11 @@ const indexHTML = `<!DOCTYPE html>
   .btn-snap { font-size: 0.75rem; padding: 0.2rem 0.55rem; border: none; border-radius: 4px; cursor: pointer; background: #2a4a2a; color: #8f8; }
   .btn-snap:hover { background: #3a6a3a; }
   .btn-snap:disabled { background: #222; color: #555; cursor: default; }
+  .btn-toggle { font-size: 0.75rem; padding: 0.2rem 0.55rem; border: none; border-radius: 4px; cursor: pointer; background: #2a4a2a; color: #8f8; }
+  .btn-toggle.disabled { background: #2a2a2a; color: #666; }
+  .btn-toggle:hover { opacity: 0.8; }
+  .cam-schedule { font-size: 0.7rem; color: #666; white-space: nowrap; }
+  .cam-schedule.active { color: #8a8; }
   .gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 1rem; padding: 1.5rem; }
   .card { background: #242424; border-radius: 8px; overflow: hidden; transition: transform 0.15s; }
   .card:hover { transform: translateY(-2px); }
@@ -632,6 +748,7 @@ const indexHTML = `<!DOCTYPE html>
   <h1>🐦 Nature Cam</h1>
   <a class="setup-link" href="/setup">Setup</a>
   <a class="setup-link" href="/manage">Manage</a>
+  <a class="setup-link" href="/config">Config</a>
   <div class="cam-controls">
     {{range .Cameras}}
     <div class="cam-zoom">
@@ -640,6 +757,8 @@ const indexHTML = `<!DOCTYPE html>
              oninput="updateZoom('{{.Name}}', this)">
       <span class="zval" id="z-{{.Name}}">{{.Zoom}}x</span>
       <button class="btn-snap" id="snap-{{.Name}}" onclick="takeSnapshot('{{.Name}}')">Snapshot</button>
+      <button class="btn-toggle{{if .Enabled}}{{else}} disabled{{end}}" id="toggle-{{.Name}}" onclick="toggleCamera('{{.Name}}', this)">{{if .Enabled}}● Live{{else}}○ Off{{end}}</button>
+      {{if .Schedule}}<span class="cam-schedule{{if .ScheduleActive}} active{{end}}" title="Operating schedule">⏱ {{.Schedule}}</span>{{end}}
     </div>
     {{end}}
   </div>
@@ -756,6 +875,19 @@ const indexHTML = `<!DOCTYPE html>
       if (r.ok) setTimeout(() => location.reload(), 4000);
     }).catch(() => { btn.textContent = 'Error'; setTimeout(() => { btn.disabled = false; btn.textContent = 'Snapshot'; }, 3000); });
   }
+  function toggleCamera(camName, btn) {
+    const enabled = btn.classList.contains('disabled'); // currently off → turn on
+    fetch('/api/cameras/enable', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({camera: camName, enabled: enabled})
+    }).then(r => {
+      if (r.ok) {
+        if (enabled) { btn.classList.remove('disabled'); btn.textContent = '\u25cf Live'; }
+        else         { btn.classList.add('disabled');    btn.textContent = '\u25cb Off'; }
+      }
+    }).catch(e => console.error('toggle failed:', e));
+  }
   setTimeout(() => location.reload(), 30000);
 </script>
 </body>
@@ -796,6 +928,11 @@ const setupHTML = `<!DOCTYPE html>
   .btn-snap { background: #2a4a2a; color: #8f8; }
   .btn-snap:hover { background: #3a6a3a; }
   .btn-snap:disabled { background: #222; color: #555; cursor: default; }
+  .btn-toggle { background: #2a4a2a; color: #8f8; }
+  .btn-toggle.disabled { background: #2a2a2a; color: #666; }
+  .btn-toggle:hover { opacity: 0.8; }
+  .cam-schedule { font-size: 0.72rem; color: #666; }
+  .cam-schedule.active { color: #8a8; }
   .cam-status { font-size: 0.75rem; color: #888; padding: 0 1rem 0.75rem; min-height: 1.2em; }
   .img-controls { padding: 0 1rem 0.75rem; border-top: 1px solid #2a2a2a; margin-top: 0.25rem; }
   .img-controls summary { font-size: 0.75rem; color: #888; cursor: pointer; padding: 0.5rem 0; user-select: none; }
@@ -826,6 +963,8 @@ const setupHTML = `<!DOCTYPE html>
 <body>
 <header>
   <h1>Camera Setup</h1>
+  <a href="/config">Config</a>
+  <a href="/manage">Manage</a>
   <a href="/">← Gallery</a>
 </header>
 <div class="cameras">
@@ -856,6 +995,9 @@ const setupHTML = `<!DOCTYPE html>
       {{end}}
       <button class="btn btn-snap" id="snap-{{.Name}}"
               onclick="takeSnapshot('{{.Name}}')">Snapshot</button>
+      <button class="btn btn-toggle{{if .Enabled}}{{else}} disabled{{end}}" id="toggle-{{.Name}}"
+              onclick="toggleCamera('{{.Name}}', this)">{{if .Enabled}}● Live{{else}}○ Off{{end}}</button>
+      {{if .Schedule}}<span class="cam-schedule{{if .ScheduleActive}} active{{end}}" title="Operating schedule">⏱ {{.Schedule}}</span>{{end}}
     </div>
     <div class="cam-status" id="st-{{.Name}}"></div>
     <details class="img-controls" id="ic-{{.Name}}">
@@ -1108,6 +1250,19 @@ function takeSnapshot(cam) {
     }
   }).catch(() => { st.textContent = 'Network error'; btn.disabled = false; btn.textContent = 'Snapshot'; });
 }
+function toggleCamera(cam, btn) {
+  const enabled = btn.classList.contains('disabled');
+  fetch('/api/cameras/enable', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({camera: cam, enabled: enabled})
+  }).then(r => {
+    if (r.ok) {
+      if (enabled) { btn.classList.remove('disabled'); btn.textContent = '\u25cf Live'; }
+      else         { btn.classList.add('disabled');    btn.textContent = '\u25cb Off'; }
+    }
+  }).catch(e => console.error('toggle failed:', e));
+}
 </script>
 </body>
 </html>`
@@ -1230,6 +1385,8 @@ const manageHTML = `<!DOCTYPE html>
 <body>
 <header>
   <h1>Manage Captures</h1>
+  <a href="/config">Config</a>
+  <a href="/setup">Setup</a>
   <a href="/">← Gallery</a>
 </header>
 <div class="toolbar">
@@ -1493,6 +1650,113 @@ fetch('/api/captures').then(r => r.json()).then(data => {
 }).catch(() => {
   document.getElementById('toolbar-status').textContent = 'Failed to load captures.';
   document.querySelector('#empty-row td').textContent = 'Failed to load captures.';
+});
+</script>
+</body>
+</html>`
+
+const configEditorHTML = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Config Editor — Nature Cam</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: system-ui, sans-serif; background: #1a1a1a; color: #eee; display: flex; flex-direction: column; height: 100vh; }
+  header { background: #111; padding: 0.75rem 1.5rem; display: flex; align-items: center; gap: 1rem; border-bottom: 1px solid #222; flex-shrink: 0; }
+  header h1 { font-size: 1.1rem; }
+  header a { color: #7af; text-decoration: none; font-size: 0.85rem; }
+  header a:hover { text-decoration: underline; }
+  header .spacer { flex: 1; }
+  .toolbar { background: #161616; border-bottom: 1px solid #222; padding: 0.5rem 1.5rem; display: flex; gap: 0.75rem; align-items: center; flex-shrink: 0; }
+  .btn-save { background: #1a4a2a; color: #8f8; border: none; border-radius: 4px; padding: 0.35rem 1rem; cursor: pointer; font-size: 0.85rem; font-weight: 600; }
+  .btn-save:hover { background: #2a6a3a; }
+  .btn-save:disabled { background: #1e2e1e; color: #4a7a4a; cursor: default; }
+  #status { font-size: 0.8rem; color: #888; }
+  #status.ok { color: #8f8; }
+  #status.err { color: #f88; white-space: pre-wrap; }
+  #status.restarting { color: #fa6; }
+  .editor-wrap { flex: 1; padding: 1rem 1.5rem; overflow: hidden; display: flex; flex-direction: column; }
+  textarea { flex: 1; width: 100%; background: #111; color: #ddd; border: 1px solid #2a2a2a; border-radius: 6px; padding: 0.75rem 1rem; font-family: 'Courier New', monospace; font-size: 0.85rem; line-height: 1.5; resize: none; outline: none; tab-size: 2; }
+  textarea:focus { border-color: #334; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Config Editor</h1>
+  <div class="spacer"></div>
+  <a href="/setup">Setup</a>
+  <a href="/manage">Manage</a>
+  <a href="/">← Gallery</a>
+</header>
+<div class="toolbar">
+  <button class="btn-save" id="save-btn" onclick="saveConfig()">Save &amp; Restart</button>
+  <span id="status"></span>
+</div>
+<div class="editor-wrap">
+  <textarea id="editor" spellcheck="false">{{.Content}}</textarea>
+</div>
+<script>
+function saveConfig() {
+  const btn = document.getElementById('save-btn');
+  const status = document.getElementById('status');
+  const yaml = document.getElementById('editor').value;
+  btn.disabled = true;
+  status.className = '';
+  status.textContent = 'Saving\u2026';
+  fetch('/api/config', {
+    method: 'POST',
+    headers: {'Content-Type': 'text/plain'},
+    body: yaml,
+  }).then(async r => {
+    const text = await r.text();
+    if (!r.ok) {
+      status.className = 'err';
+      status.textContent = text.trim();
+      btn.disabled = false;
+    } else {
+      status.className = 'restarting';
+      status.textContent = 'Saved \u2014 reloading\u2026';
+      const deadline = Date.now() + 30000;
+      const poll = () => {
+        if (Date.now() > deadline) {
+          status.textContent = 'Timed out waiting for reload \u2014 try refreshing manually.';
+          btn.disabled = false;
+          return;
+        }
+        fetch('/health').then(r => {
+          if (r.ok) { location.href = '/'; }
+          else setTimeout(poll, 500);
+        }).catch(() => setTimeout(poll, 500));
+      };
+      setTimeout(poll, 800);
+    }
+  }).catch(e => {
+    status.className = 'err';
+    status.textContent = 'Network error: ' + e;
+    btn.disabled = false;
+  });
+}
+
+// Ctrl+S / Cmd+S to save.
+document.addEventListener('keydown', e => {
+  if ((e.ctrlKey || e.metaKey) && e.key === 's') {
+    e.preventDefault();
+    saveConfig();
+  }
+});
+
+// Tab inserts two spaces in the textarea.
+document.getElementById('editor').addEventListener('keydown', e => {
+  if (e.key === 'Tab') {
+    e.preventDefault();
+    const el = e.target;
+    const start = el.selectionStart;
+    const end = el.selectionEnd;
+    el.value = el.value.slice(0, start) + '  ' + el.value.slice(end);
+    el.selectionStart = el.selectionEnd = start + 2;
+  }
 });
 </script>
 </body>
