@@ -63,11 +63,12 @@ All configuration lives in a single YAML file (default: `config.yaml`). The conf
 
 ```yaml
 output_dir: "./captures"         # where photos and videos are saved
+max_storage_mb: 0                # delete oldest captures above this total size; 0 = no limit
 capture_mode: "both"             # photo | video | both
 trigger_mode: "motion"           # motion | timed
 capture_interval_secs: 60        # timed mode: seconds between captures
 sensitivity: 8.0                 # motion: mean luma diff threshold (0–255)
-cooldown_secs: 10                # motion: min seconds between captures
+cooldown_secs: 10                # motion: min seconds from the end of one capture to the next
 video_duration_secs: 10          # length of each video clip (seconds)
 http_addr: ":8080"               # web UI / API listen address
 log_level: "info"                # debug | info | warn | error
@@ -209,7 +210,7 @@ Controls can also be adjusted live from the Setup page or via `POST /api/control
 
 #### `motion` (default)
 
-Captures when the motion detector fires. The preview stream runs continuously; each frame is compared against the previous one. When the mean luma difference exceeds `sensitivity` and `cooldown_secs` have elapsed since the last capture, a capture is triggered.
+Captures when the motion detector fires. The preview stream runs continuously; each frame is compared against the previous one. When the mean luma difference exceeds `sensitivity` and `cooldown_secs` have elapsed since the last capture finished, a capture is triggered.
 
 Key settings:
 - `sensitivity` — lower = more sensitive. Start at `8.0`, raise if wind or shadows cause false triggers.
@@ -304,7 +305,7 @@ The motion detector works on the Y (luma) plane of the preview JPEG frames:
 
 1. Decode the JPEG frame and extract the Y plane.
 2. Compute the mean absolute difference between the current frame and the previous frame, pixel by pixel.
-3. If the mean diff exceeds `sensitivity` **and** `cooldown_secs` have elapsed since the last capture, emit a motion event.
+3. If the mean diff exceeds `sensitivity` **and** `cooldown_secs` have elapsed since the last capture finished, emit a motion event.
 4. The preview stream is stopped, capture runs, then the preview restarts.
 
 **Tuning sensitivity:**
@@ -334,6 +335,18 @@ The motion detector works on the Y (luma) plane of the preview JPEG frames:
 4. The browser polls `/health` every 500 ms and redirects to the gallery once the server is back (typically under one second).
 
 ---
+
+## Web Password
+
+Set the `NATURECAM_PASSWORD` environment variable to require a login for the whole web UI and API (HTTP Basic auth, any username). `/health` stays open.
+
+Without a password, the gallery and camera controls are open to your network, but config editing and deletion are disabled.
+
+- Keep the password out of `config.yaml`. That file is in git.
+- `output_dir` and `http_addr` can only be changed in the file on the device, not in the web editor.
+- Traffic is plain HTTP. Do not forward the port to the internet; use a VPN.
+
+For systemd, put `NATURECAM_PASSWORD=...` in a file that only root can read (mode 600), and add `EnvironmentFile=/etc/naturecam.env` to `[Service]`.
 
 ## HTTP API
 

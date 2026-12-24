@@ -283,7 +283,8 @@ func captureVideoV4L2(cfg *config.Config, opts VideoOptions) (string, error) {
 	if vf := combineVFFilters(ffmpegZoomFilter(opts.Zoom, opts.Width, opts.Height), ffmpegControlsFilter(opts.Controls)); vf != "" {
 		args = append(args, "-vf", vf)
 	}
-	args = append(args, "-y", opts.OutputPath)
+	// Webcams often send 4:2:2 MJPEG; browsers only play 4:2:0 H.264.
+	args = append(args, "-pix_fmt", "yuv420p", "-y", opts.OutputPath)
 	return opts.OutputPath, runCmd("ffmpeg", args...)
 }
 
@@ -311,7 +312,8 @@ func captureVideoMJPEG(cfg *config.Config, opts VideoOptions) (string, error) {
 	if vf := combineVFFilters(ffmpegZoomFilter(opts.Zoom, opts.Width, opts.Height), ffmpegControlsFilter(opts.Controls)); vf != "" {
 		args = append(args, "-vf", vf)
 	}
-	args = append(args, "-y", opts.OutputPath)
+	// Webcams often send 4:2:2 MJPEG; browsers only play 4:2:0 H.264.
+	args = append(args, "-pix_fmt", "yuv420p", "-y", opts.OutputPath)
 	return opts.OutputPath, runCmd("ffmpeg", args...)
 }
 

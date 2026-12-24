@@ -104,7 +104,8 @@ http_addr: ":8080"
 | `output_dir` | `./captures` | Where photos and videos are saved |
 | `capture_mode` | `both` | `photo`, `video`, or `both` |
 | `sensitivity` | `8.0` | Motion threshold (0–255). Lower = more sensitive |
-| `cooldown_secs` | `10` | Minimum seconds between captures per camera |
+| `cooldown_secs` | `10` | Minimum seconds from the end of one capture to the next, per camera |
+| `max_storage_mb` | `0` | Total size limit for captures; the oldest are deleted first. `0` = no limit |
 | `video_duration_secs` | `10` | Length of each video clip in seconds |
 | `http_addr` | `:8080` | Address for the web gallery |
 | `log_level` | `info` | `debug`, `info`, `warn`, or `error` |
@@ -191,6 +192,18 @@ The gallery:
 - Each card links to a full viewer with download button
 
 ---
+
+## Web Password
+
+Set the `NATURECAM_PASSWORD` environment variable to require a login for the whole web UI and API (HTTP Basic auth, any username). `/health` stays open.
+
+Without a password, the gallery and camera controls are open to your network, but config editing and deletion are disabled.
+
+- Keep the password out of `config.yaml`. That file is in git.
+- `output_dir` and `http_addr` can only be changed in the file on the device, not in the web editor.
+- Traffic is plain HTTP. Do not forward the port to the internet; use a VPN.
+
+For systemd, put `NATURECAM_PASSWORD=...` in a file that only root can read (mode 600), and add `EnvironmentFile=/etc/naturecam.env` to `[Service]`.
 
 ## REST API
 

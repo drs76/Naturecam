@@ -38,7 +38,8 @@ internal/camera/            libcamera + V4L2/ffmpeg backends, CameraLock
 internal/mjpeg/             raw MJPEG stream parser (SOI/EOI scanning)
 internal/motion/            Y-plane luma diff motion detector
 internal/capture/           orchestrator: preview → detect → capture → restart
-internal/server/            HTTP gallery + live zoom API
+internal/server/            HTTP gallery + live zoom API, login and request checks
+internal/storage/           capture filenames, thumbnails, storage limit
 config.yaml                 default config (fully commented)
 ```
 
@@ -82,7 +83,9 @@ Each camera gets its own `CameraLock`. CSI and USB cameras run fully in parallel
 ## Key Config Knobs
 
 - `sensitivity` — mean Y-plane diff threshold (0–255); start at `8.0`, raise to reduce false triggers
-- `cooldown_secs` — min seconds between captures (per camera)
+- `cooldown_secs` — min seconds from the end of one capture to the next (per camera)
+- `max_storage_mb` — total capture size limit, oldest deleted first; `0` = no limit
+- `NATURECAM_PASSWORD` (env var, not config) — web login; without it, config editing and deletion are off
 - `zoom` — digital zoom 1.0–model max; also adjustable live via `POST /api/zoom`
 - `capture_mode` — `photo`, `video`, or `both`
 - All global defaults can be overridden per-camera in the `cameras:` list

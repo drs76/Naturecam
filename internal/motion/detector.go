@@ -46,6 +46,13 @@ func (d *Detector) Reset() {
 	d.prevLuma = nil
 }
 
+// CaptureDone restarts the cooldown, so that it is measured from the end of a
+// capture. A video can last longer than the cooldown itself. Call from the
+// goroutine that calls ProcessFrame.
+func (d *Detector) CaptureDone() {
+	d.lastCapture = time.Now()
+}
+
 // ProcessFrame decodes a JPEG frame and checks for motion against the
 // previous frame. A MotionEvent is sent on Events if motion is detected
 // and the cooldown has elapsed.

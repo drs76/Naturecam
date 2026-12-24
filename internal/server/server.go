@@ -17,6 +17,7 @@ import (
 
 	"naturecam/internal/camera"
 	"naturecam/internal/config"
+	"naturecam/internal/storage"
 )
 
 // CameraController is implemented by capture.Orchestrator.
@@ -65,6 +66,7 @@ type CameraStatus struct {
 type Server struct {
 	cfg        *config.Config
 	configPath string
+	password   string // empty = no login; config editing and deletion are off
 	logger     *slog.Logger
 	cameras    map[string]CameraController // keyed by camera name
 	mux        *http.ServeMux
@@ -75,14 +77,17 @@ type Server struct {
 // configPath is the path to the YAML config file, used by the config editor.
 // reloadCh is signalled when the config editor saves a valid config.
 func New(cfg *config.Config, configPath string, logger *slog.Logger, cameras map[string]CameraController, reloadCh chan<- struct{}) *Server {
-	s := &Server{cfg: cfg, configPath: configPath, logger: logger, cameras: cameras, mux: http.NewServeMux(), reloadCh: reloadCh}
+	s := &Server{cfg: cfg, configPath: configPath, password: os.Getenv(PasswordEnv), logger: logger, cameras: cameras, mux: http.NewServeMux(), reloadCh: reloadCh}
 	s.registerRoutes()
 	return s
 }
 
 // Start begins serving HTTP. Blocks until ctx is cancelled, then shuts down gracefully.
 func (s *Server) Start(ctx context.Context) error {
-	srv := &http.Server{Addr: s.cfg.HTTPAddr, Handler: s.mux}
+	srv := &http.Server{Addr: s.cfg.HTTPAddr, Handler: s.secure(s.mux), ReadHeaderTimeout: 10 * time.Second}
+	if s.password == "" {
+		s.logger.Warn("no web password set; config editing and deletion are disabled", "env", PasswordEnv)
+	}
 	s.logger.Info("http server listening", "addr", s.cfg.HTTPAddr)
 
 	errCh := make(chan error, 1)
@@ -107,6 +112,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/setup", s.handleSetup)
 	s.mux.HandleFunc("/preview/", s.handlePreview)
 	s.mux.HandleFunc("/media/", s.handleMedia)
+	s.mux.HandleFunc("/thumb/", s.handleThumb)
 	s.mux.HandleFunc("/view/", s.handleView)
 	s.mux.HandleFunc("/api/captures", s.handleAPICaptures)
 	s.mux.HandleFunc("/api/cameras", s.handleAPICameras)
@@ -122,18 +128,6 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/health", s.handleHealth)
 }
 
-// parseCameraFromFilename extracts the camera name embedded in filenames.
-// New format: 20260330_143512_garden_photo.jpg → "garden"
-// Old format: 20260330_143512_photo.jpg        → ""
-func parseCameraFromFilename(name string) string {
-	base := strings.TrimSuffix(name, filepath.Ext(name))
-	parts := strings.SplitN(base, "_", 4)
-	if len(parts) == 4 {
-		return parts[2]
-	}
-	return ""
-}
-
 // listCaptures scans the output directory and returns captures sorted newest first.
 func (s *Server) listCaptures() ([]CaptureInfo, error) {
 	entries, err := os.ReadDir(s.cfg.OutputDir)
@@ -142,7 +136,7 @@ func (s *Server) listCaptures() ([]CaptureInfo, error) {
 	}
 	var captures []CaptureInfo
 	for _, e := range entries {
-		if e.IsDir() {
+		if !e.Type().IsRegular() || !storage.IsCapture(e.Name()) {
 			continue
 		}
 		name := e.Name()
@@ -165,7 +159,7 @@ func (s *Server) listCaptures() ([]CaptureInfo, error) {
 			SizeBytes: info.Size(),
 			CreatedAt: info.ModTime(),
 			Type:      typ,
-			Camera:    parseCameraFromFilename(name),
+			Camera:    storage.CameraName(name),
 			URL:       "/media/" + name,
 			ViewURL:   "/view/" + name,
 		})
@@ -234,6 +228,9 @@ func (s *Server) cameraStatuses() []CameraStatus {
 	return out
 }
 
+// galleryPageSize is the number of captures on one gallery page.
+const galleryPageSize = 60
+
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/" {
 		http.NotFound(w, r)
@@ -245,12 +242,26 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
+	total := len(captures)
+	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+	page = max(1, min(page, (total+galleryPageSize-1)/galleryPageSize))
+	start := (page - 1) * galleryPageSize
+	end := min(start+galleryPageSize, total)
 	data := struct {
-		Captures []CaptureInfo
-		Cameras  []CameraStatus
+		Captures   []CaptureInfo
+		Cameras    []CameraStatus
+		Total      int
+		Page       int
+		Prev, Next int // 0 = no such page
 	}{
-		Captures: captures,
+		Captures: captures[start:end],
 		Cameras:  s.cameraStatuses(),
+		Total:    total,
+		Page:     page,
+		Prev:     page - 1,
+	}
+	if end < total {
+		data.Next = page + 1
 	}
 	t := template.Must(template.New("index").Parse(indexHTML))
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -261,19 +272,35 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimPrefix(r.URL.Path, "/media/")
-	full, ok := s.safeFilename(name)
+	full, ok := s.captureFile(name)
 	if !ok {
-		http.Error(w, "invalid filename", http.StatusBadRequest)
+		http.NotFound(w, r)
 		return
 	}
 	http.ServeFile(w, r, full)
 }
 
+// handleThumb serves a small copy of a photo for the gallery grid.
+func (s *Server) handleThumb(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimPrefix(r.URL.Path, "/thumb/")
+	full, ok := s.captureFile(name)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	thumb, err := storage.Thumbnail(s.cfg.OutputDir, name)
+	if err != nil {
+		s.logger.Warn("thumbnail failed; serving full photo", "file", name, "err", err)
+		thumb = full
+	}
+	http.ServeFile(w, r, thumb)
+}
+
 func (s *Server) handleView(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimPrefix(r.URL.Path, "/view/")
-	full, ok := s.safeFilename(name)
+	full, ok := s.captureFile(name)
 	if !ok {
-		http.Error(w, "invalid filename", http.StatusBadRequest)
+		http.NotFound(w, r)
 		return
 	}
 	info, err := os.Stat(full)
@@ -296,7 +323,7 @@ func (s *Server) handleView(w http.ResponseWriter, r *http.Request) {
 	}{
 		Filename: name,
 		Type:     typ,
-		Camera:   parseCameraFromFilename(name),
+		Camera:   storage.CameraName(name),
 		Size:     info.Size(),
 		ModTime:  info.ModTime(),
 		MediaURL: "/media/" + name,
@@ -546,6 +573,10 @@ func (s *Server) handleAPIDelete(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if s.password == "" {
+		deleteDisabled(w)
+		return
+	}
 	var body struct {
 		Filenames []string `json:"filenames"`
 	}
@@ -561,12 +592,11 @@ func (s *Server) handleAPIDelete(w http.ResponseWriter, r *http.Request) {
 	deleted := []string{}
 	errors := map[string]string{}
 	for _, name := range body.Filenames {
-		full, ok := s.safeFilename(name)
-		if !ok {
+		if _, ok := s.captureFile(name); !ok {
 			errors[name] = "invalid filename"
 			continue
 		}
-		if err := os.Remove(full); err != nil {
+		if err := storage.Remove(s.cfg.OutputDir, name); err != nil {
 			errors[name] = err.Error()
 			continue
 		}
@@ -617,6 +647,10 @@ func (s *Server) handleAPIEnable(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleConfigEditor(w http.ResponseWriter, r *http.Request) {
+	if s.password == "" {
+		http.Error(w, "Config editing is "+noPasswordMsg, http.StatusForbidden)
+		return
+	}
 	raw, err := os.ReadFile(s.configPath)
 	if err != nil {
 		http.Error(w, "cannot read config: "+err.Error(), http.StatusInternalServerError)
@@ -631,6 +665,10 @@ func (s *Server) handleConfigEditor(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAPIConfig(w http.ResponseWriter, r *http.Request) {
+	if s.password == "" {
+		http.Error(w, "Config editing is "+noPasswordMsg, http.StatusForbidden)
+		return
+	}
 	switch r.Method {
 	case http.MethodGet:
 		raw, err := os.ReadFile(s.configPath)
@@ -642,7 +680,7 @@ func (s *Server) handleAPIConfig(w http.ResponseWriter, r *http.Request) {
 		w.Write(raw)
 
 	case http.MethodPost:
-		raw, err := io.ReadAll(r.Body)
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
 		if err != nil {
 			http.Error(w, "read body: "+err.Error(), http.StatusBadRequest)
 			return
@@ -654,6 +692,10 @@ func (s *Server) handleAPIConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := cfg.Validate(); err != nil {
+			http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+			return
+		}
+		if err := s.checkWebConfig(cfg); err != nil {
 			http.Error(w, err.Error(), http.StatusUnprocessableEntity)
 			return
 		}
@@ -786,7 +828,7 @@ const indexHTML = `<!DOCTYPE html>
   <div class="card">
     <a href="{{.ViewURL}}">
       {{if eq .Type "photo"}}
-      <div class="card-thumb"><img src="{{.URL}}" alt="{{.Filename}}" loading="lazy"></div>
+      <div class="card-thumb"><img src="/thumb/{{.Filename}}" alt="{{.Filename}}" loading="lazy"></div>
       {{else}}
       <div class="card-thumb">🎬</div>
       {{end}}
@@ -802,7 +844,10 @@ const indexHTML = `<!DOCTYPE html>
   </div>
   {{end}}
 </div>
-<footer>Auto-refreshes every 30 s &nbsp;·&nbsp; {{len .Captures}} captures</footer>
+<footer>
+  {{if .Prev}}<a href="/?page={{.Prev}}" style="color:#7af">← Newer</a> &nbsp;·&nbsp; {{end}}Page {{.Page}}{{if .Next}} &nbsp;·&nbsp; <a href="/?page={{.Next}}" style="color:#7af">Older →</a>{{end}}
+</footer>
+<footer>Auto-refreshes every 30 s &nbsp;·&nbsp; {{.Total}} captures</footer>
 <script>
   // Timed-mode countdown logic.
   // Initialise each countdown chip from its data-next attribute, then tick
