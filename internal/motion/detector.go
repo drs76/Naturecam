@@ -54,6 +54,7 @@ type Detector struct {
 	prevLuma    []uint8   // Y-plane of the previous frame; nil on first frame
 	Events      chan MotionEvent
 	logger      *slog.Logger
+	history     history
 }
 
 // NewDetector creates a Detector. threshold is the mean Y-plane difference
@@ -69,8 +70,14 @@ func NewDetector(threshold float64, cooldown time.Duration, logger *slog.Logger)
 	}
 }
 
-// SetZone limits detection to part of the picture. Call before ProcessFrame.
-func (d *Detector) SetZone(z Zone) { d.zone = z }
+// SetZone limits detection to part of the picture. Call from the goroutine
+// that calls ProcessFrame, followed by Reset if frames were already processed.
+func (d *Detector) SetZone(z Zone) {
+	if z != d.zone {
+		d.history.clear() // old scores do not apply to the new zone
+	}
+	d.zone = z
+}
 
 // Reset clears the previous frame so the next ProcessFrame call starts fresh.
 // Call after the preview stream is restarted to avoid false positives.
@@ -107,7 +114,12 @@ func (d *Detector) ProcessFrame(jpegData []byte) error {
 
 	d.logger.Debug("frame diff", "mean_diff", fmt.Sprintf("%.2f", diff))
 
-	if diff > d.threshold && !time.Now().Before(d.settledAt) && time.Since(d.lastCapture) > d.cooldown {
+	if time.Now().Before(d.settledAt) {
+		return nil
+	}
+	d.history.add(diff)
+
+	if diff > d.threshold && time.Since(d.lastCapture) > d.cooldown {
 		d.lastCapture = time.Now()
 		select {
 		case d.Events <- MotionEvent{DetectedAt: d.lastCapture, MeanDiff: diff}:

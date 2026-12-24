@@ -32,16 +32,16 @@ const (
 // own default. Non-nil fields are always applied to both preview and capture.
 type ImageControls struct {
 	// Shared (libcamera + V4L2/ffmpeg eq filter)
-	Brightness *float64 `yaml:"brightness"` // -1.0 to 1.0  (default 0.0)
-	Contrast   *float64 `yaml:"contrast"`   //  0.0 to 2.0  (default 1.0)
-	Saturation *float64 `yaml:"saturation"` //  0.0 to 2.0  (default 1.0)
-	Sharpness  *float64 `yaml:"sharpness"`  //  0.0 to 2.0  (default 1.0)
+	Brightness *float64 `yaml:"brightness" json:"brightness"` // -1.0 to 1.0  (default 0.0)
+	Contrast   *float64 `yaml:"contrast" json:"contrast"`   //  0.0 to 2.0  (default 1.0)
+	Saturation *float64 `yaml:"saturation" json:"saturation"` //  0.0 to 2.0  (default 1.0)
+	Sharpness  *float64 `yaml:"sharpness" json:"sharpness"`  //  0.0 to 2.0  (default 1.0)
 
 	// libcamera only (ignored for v4l2)
-	ShutterUS *int     `yaml:"shutter_us"` // exposure time in µs; nil = auto
-	Gain      *float64 `yaml:"gain"`       // analog gain; nil = auto
-	EV        *float64 `yaml:"ev"`         // exposure compensation -10 to 10 (default 0.0)
-	AWB       string   `yaml:"awb"`        // auto|incandescent|tungsten|fluorescent|indoor|daylight|cloudy
+	ShutterUS *int     `yaml:"shutter_us" json:"shutter_us"` // exposure time in µs; nil = auto
+	Gain      *float64 `yaml:"gain" json:"gain"`       // analog gain; nil = auto
+	EV        *float64 `yaml:"ev" json:"ev"`         // exposure compensation -10 to 10 (default 0.0)
+	AWB       string   `yaml:"awb" json:"awb"`        // auto|incandescent|tungsten|fluorescent|indoor|daylight|cloudy
 }
 
 type Backend string
@@ -340,7 +340,8 @@ func (c *Config) applyDefaults() {
 	}
 }
 
-func validateZone(z []float64) error {
+// ValidateZone checks a detect_zone value.
+func ValidateZone(z []float64) error {
 	if len(z) == 0 {
 		return nil
 	}
@@ -429,7 +430,7 @@ func (c *Config) Validate() error {
 		if e.CaptureIntervalSecs < 0 {
 			return fmt.Errorf("camera %q: capture_interval_secs must be >= 1", e.Name)
 		}
-		if err := validateZone(e.DetectZone); err != nil {
+		if err := ValidateZone(e.DetectZone); err != nil {
 			return fmt.Errorf("camera %q: %w", e.Name, err)
 		}
 		if _, _, err := ParseSchedule(e.Schedule); err != nil {

@@ -133,3 +133,34 @@ func TestZoneRect(t *testing.T) {
 		}
 	}
 }
+
+func TestStatus(t *testing.T) {
+	d := NewDetector(300, 0, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	feed := func(l uint8) {
+		if err := d.ProcessFrame(frame(t, l)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	feed(0)
+	feed(200) // still settling: not scored
+	if st := d.Status(); st.Live || st.Peak != 0 || st.Threshold != 300 {
+		t.Errorf("while settling: %+v", st)
+	}
+	d.settledAt = time.Now()
+	feed(100)
+	feed(100)
+	if st := d.Status(); !st.Live || st.Score != 0 || st.Peak < 95 || st.Peak > 105 {
+		t.Errorf("after settling: %+v", st)
+	}
+	for i := 0; i < historyLen; i++ {
+		feed(100)
+	}
+	if st := d.Status(); st.Peak != 0 {
+		t.Errorf("old peak kept: %+v", st)
+	}
+	feed(0)
+	d.SetZone(Zone{Width: 50, Height: 50})
+	if st := d.Status(); st.Peak != 0 {
+		t.Errorf("scores kept after zone change: %+v", st)
+	}
+}

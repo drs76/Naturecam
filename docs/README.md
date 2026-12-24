@@ -322,9 +322,9 @@ The motion detector works on the Y (luma) plane of the preview JPEG frames:
 
 `detect_zone` limits motion detection to a box, so that moving bushes elsewhere do not trigger captures. Photos and videos still show the full view.
 
-1. On the Setup page, click **Detection zone** and drag a box around the feeder.
-2. Copy the line it shows into the camera's entry on the Config page, and save.
-3. Retune `sensitivity`. The diff is now averaged over the box only, so the same bird scores higher.
+1. On the Setup page, click **Detection zone**, drag a box around the feeder, and click **Save zone**.
+2. Watch the live motion score under the picture. It shows the current score, the peak of the last 10 seconds, and the score that triggers a capture.
+3. Set `sensitivity` between the peak you see from wind and the peak you see from a bird.
 
 The box is relative to the zoomed picture. Draw it again if you change the zoom.
 
@@ -435,7 +435,23 @@ All endpoints return JSON unless noted. POST bodies are JSON.
 }
 ```
 
-Any field can be omitted to leave it unchanged.
+An omitted field returns to its default. Send every value you want to keep.
+
+### Saved settings
+
+Zoom, image controls and the detection zone are applied at once and written to `config.yaml`, so they survive a restart. This needs a web password; without one they last until the next restart. The response says which: `"saved": true`, or `"saved": false` with `save_error`. Only the changed setting's line is edited; comments stay.
+
+**`POST /api/zone`** — set the detection zone, `[left, top, width, height]` in percent. An empty list watches the whole picture.
+
+```json
+{ "camera": "feeder", "zone": [30, 20, 40, 50] }
+```
+
+**`GET /api/motion`** — recent motion scores for each camera. `peak` covers the last 50 frames (10 s at 5 fps).
+
+```json
+{ "feeder": { "threshold": 10, "score": 1.2, "peak": 8.4, "live": true } }
+```
 
 ### Captures
 
