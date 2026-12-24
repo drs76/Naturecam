@@ -83,6 +83,7 @@ Each camera gets its own `CameraLock`. CSI and USB cameras run fully in parallel
 ## Key Config Knobs
 
 - `sensitivity` — mean Y-plane diff threshold (0–255); start at `8.0`, raise to reduce false triggers
+- `detect_zone` — per camera, `[left, top, width, height]` in percent; only this box is checked for motion (relative to the zoomed picture)
 - `cooldown_secs` — min seconds from the end of one capture to the next (per camera)
 - `max_storage_mb` — total capture size limit, oldest deleted first; `0` = no limit
 - `NATURECAM_PASSWORD` (env var, not config) — web login; without it, config editing and deletion are off

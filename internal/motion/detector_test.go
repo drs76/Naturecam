@@ -77,3 +77,59 @@ func TestMotionIgnoredWhilePreviewSettles(t *testing.T) {
 		<-d.Events
 	}
 }
+
+func TestZoneIgnoresMotionOutside(t *testing.T) {
+	// A 100x100 picture where only the 10x10 square at (x, y) changes.
+	picture := func(x, y int, luma uint8) []byte {
+		img := image.NewYCbCr(image.Rect(0, 0, 100, 100), image.YCbCrSubsampleRatio420)
+		for i := range img.Cb {
+			img.Cb[i], img.Cr[i] = 128, 128
+		}
+		for j := y; j < y+10; j++ {
+			for i := x; i < x+10; i++ {
+				img.Y[img.YOffset(i, j)] = luma
+			}
+		}
+		var b bytes.Buffer
+		if err := jpeg.Encode(&b, img, &jpeg.Options{Quality: 95}); err != nil {
+			t.Fatal(err)
+		}
+		return b.Bytes()
+	}
+	triggers := func(z Zone, x, y int) bool {
+		d := NewDetector(10, 0, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		d.settle = 0
+		d.SetZone(z)
+		for _, l := range []uint8{0, 200} {
+			if err := d.ProcessFrame(picture(x, y, l)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return len(d.Events) == 1
+	}
+	zone := Zone{Left: 40, Top: 40, Width: 20, Height: 20}
+	if !triggers(zone, 45, 45) {
+		t.Error("bird in the zone missed")
+	}
+	if triggers(zone, 5, 5) || triggers(zone, 80, 45) {
+		t.Error("bush outside the zone triggered")
+	}
+	// The same bird is diluted when the whole picture is averaged.
+	if triggers(Zone{}, 45, 45) {
+		t.Error("expected the whole-picture average to stay below the threshold")
+	}
+}
+
+func TestZoneRect(t *testing.T) {
+	b := image.Rect(0, 0, 640, 480)
+	for z, want := range map[Zone]image.Rectangle{
+		{}:                  b,
+		{0, 0, 100, 100}:    b,
+		{25, 50, 50, 25}:    image.Rect(160, 240, 480, 360),
+		{99.99, 0, 0.01, 1}: image.Rect(639, 0, 640, 5),
+	} {
+		if got := z.rect(b); got != want {
+			t.Errorf("%v: got %v, want %v", z, got, want)
+		}
+	}
+}

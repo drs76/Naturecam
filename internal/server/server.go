@@ -58,6 +58,7 @@ type CameraStatus struct {
 	CaptureIntervalSecs int     `json:"capture_interval_secs"`
 	NextCaptureSecs     float64 `json:"next_capture_secs"` // -1 if not timed or timer not running
 	Enabled             bool    `json:"enabled"`
+	DetectZone          []float64 `json:"detect_zone,omitempty"` // [left, top, width, height] in percent
 	Schedule            string  `json:"schedule"`      // empty = no schedule
 	ScheduleActive      bool    `json:"schedule_active"` // true if currently within schedule window
 }
@@ -221,6 +222,7 @@ func (s *Server) cameraStatuses() []CameraStatus {
 			CaptureIntervalSecs: camCfg.CaptureIntervalSecs,
 			NextCaptureSecs:     nextCaptureSecs,
 			Enabled:             enabled,
+			DetectZone:          e.DetectZone,
 			Schedule:            schedule,
 			ScheduleActive:      scheduleActive,
 		})
@@ -959,6 +961,13 @@ const setupHTML = `<!DOCTYPE html>
   .cam-preview { width: 100%; aspect-ratio: 4/3; background: #111; position: relative; overflow: hidden; cursor: zoom-in; }
   .cam-preview img { width: 100%; height: 100%; object-fit: contain; display: block; }
   .cam-preview .waiting { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: #555; font-size: 0.85rem; pointer-events: none; }
+  .cam-preview.drawing { cursor: crosshair; touch-action: none; }
+  .zone-box { position: absolute; display: none; border: 2px solid #fd4; box-shadow: 0 0 0 1px #000; pointer-events: none; }
+  .btn-zone { background: #4a4420; color: #fd4; }
+  .btn-zone:hover { background: #6a6230; }
+  .zone-out { font-size: 0.78rem; color: #ccc; padding: 0 1rem 0.75rem; }
+  .zone-out:empty { display: none; }
+  .zone-out code { display: block; margin-top: 0.3rem; padding: 0.4rem 0.6rem; background: #111; color: #fd4; border-radius: 4px; user-select: all; }
   .cam-preview .fs-hint { position: absolute; bottom: 6px; right: 8px; font-size: 0.7rem; color: #666; pointer-events: none; opacity: 0; transition: opacity 0.2s; }
   .cam-preview:hover .fs-hint { opacity: 1; }
   .cam-controls { padding: 0.8rem 1rem; display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap; }
@@ -1019,11 +1028,12 @@ const setupHTML = `<!DOCTYPE html>
       <span class="cam-name">{{.Name}}</span>
       <span class="cam-meta">{{.Model}} / {{.Backend}}</span>
     </div>
-    <div class="cam-preview" id="wrap-{{.Name}}" onclick="openFS('{{.Name}}',{{.Zoom}})">
+    <div class="cam-preview" id="wrap-{{.Name}}" data-zone="{{range .DetectZone}}{{.}} {{end}}" onclick="previewClick('{{.Name}}',{{.Zoom}})">
       <div class="waiting" id="wait-{{.Name}}">Waiting for stream...</div>
       <img src="/preview/{{.Name}}" alt="{{.Name}}"
            onload="document.getElementById('wait-{{.Name}}').style.display='none'"
            onerror="document.getElementById('wait-{{.Name}}').textContent='Stream unavailable'">
+      <div class="zone-box" id="zone-{{.Name}}"></div>
       <span class="fs-hint">click to expand</span>
     </div>
     <div class="cam-controls">
@@ -1040,11 +1050,14 @@ const setupHTML = `<!DOCTYPE html>
       {{end}}
       <button class="btn btn-snap" id="snap-{{.Name}}"
               onclick="takeSnapshot('{{.Name}}')">Snapshot</button>
+      <button class="btn btn-zone" id="zb-{{.Name}}"
+              onclick="zoneDraw('{{.Name}}')">Detection zone</button>
       <button class="btn btn-toggle{{if .Enabled}}{{else}} disabled{{end}}" id="toggle-{{.Name}}"
               onclick="toggleCamera('{{.Name}}', this)">{{if .Enabled}}● Live{{else}}○ Off{{end}}</button>
       {{if .Schedule}}<span class="cam-schedule{{if .ScheduleActive}} active{{end}}" title="Operating schedule">⏱ {{.Schedule}}</span>{{end}}
     </div>
     <div class="cam-status" id="st-{{.Name}}"></div>
+    <div class="zone-out" id="zo-{{.Name}}"></div>
     <details class="img-controls" id="ic-{{.Name}}">
       <summary>Image controls</summary>
       <div class="ctrl-grid">
@@ -1171,6 +1184,90 @@ function fsApplyZoom(v) {
 }
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && fsCam) closeFS(); });
 document.addEventListener('fullscreenchange', () => { if (!document.fullscreenElement && fsCam) closeFS(); });
+
+// ---- Detection zone ----
+var zones = {};      // cam → [left, top, width, height] in percent
+var zoneDrawing = ''; // camera being drawn on
+// Area of the preview box covered by the picture (object-fit: contain).
+function picRect(cam) {
+  var wrap = document.getElementById('wrap-' + cam), img = wrap.querySelector('img');
+  var W = wrap.clientWidth, H = wrap.clientHeight;
+  var nw = img.naturalWidth || 4, nh = img.naturalHeight || 3;
+  var s = Math.min(W / nw, H / nh);
+  return {x: (W - nw * s) / 2, y: (H - nh * s) / 2, w: nw * s, h: nh * s};
+}
+function zoneShow(cam) {
+  var box = document.getElementById('zone-' + cam), z = zones[cam];
+  if (!z) { box.style.display = 'none'; return; }
+  var p = picRect(cam);
+  box.style.left   = (p.x + z[0] * p.w / 100) + 'px';
+  box.style.top    = (p.y + z[1] * p.h / 100) + 'px';
+  box.style.width  = (z[2] * p.w / 100) + 'px';
+  box.style.height = (z[3] * p.h / 100) + 'px';
+  box.style.display = 'block';
+}
+function previewClick(cam, zoom) {
+  var wrap = document.getElementById('wrap-' + cam);
+  if (zoneDrawing === cam || wrap.dataset.drew) { delete wrap.dataset.drew; return; }
+  openFS(cam, zoom);
+}
+function zoneMode(cam, on) {
+  zoneDrawing = on ? cam : '';
+  document.getElementById('wrap-' + cam).classList.toggle('drawing', on);
+  document.getElementById('zb-' + cam).textContent = on ? 'Cancel' : 'Detection zone';
+}
+function zoneDraw(cam) {
+  if (zoneDrawing === cam) { zoneMode(cam, false); document.getElementById('zo-' + cam).textContent = ''; return; }
+  if (zoneDrawing) zoneMode(zoneDrawing, false);
+  zoneMode(cam, true);
+  document.getElementById('zo-' + cam).textContent = 'Drag a box around the feeder on the picture above.';
+}
+function zoneResult(cam) {
+  var out = document.getElementById('zo-' + cam), code = document.createElement('code');
+  code.textContent = '    detect_zone: [' + zones[cam].join(', ') + ']';
+  out.textContent = 'Not saved yet. On the Config page, put this line under "' + cam + '", in line with its other settings (replace any existing detect_zone):';
+  out.appendChild(code);
+}
+document.querySelectorAll('.cam-preview').forEach(wrap => {
+  var cam = wrap.id.replace('wrap-', ''), start = null, before;
+  var saved = wrap.dataset.zone.trim();
+  if (saved) zones[cam] = saved.split(' ').map(Number);
+  var img = wrap.querySelector('img');
+  img.draggable = false;
+  img.addEventListener('load', () => zoneShow(cam));
+  zoneShow(cam);
+  function at(e) {
+    var r = wrap.getBoundingClientRect(), p = picRect(cam);
+    var pct = (v, size) => Math.round(Math.max(0, Math.min(100, v * 100 / size)));
+    return [pct(e.clientX - r.left - p.x, p.w), pct(e.clientY - r.top - p.y, p.h)];
+  }
+  wrap.addEventListener('pointerdown', e => {
+    if (zoneDrawing !== cam) return;
+    e.preventDefault();
+    wrap.setPointerCapture(e.pointerId);
+    start = at(e); before = zones[cam];
+  });
+  wrap.addEventListener('pointermove', e => {
+    if (!start) return;
+    var c = at(e);
+    zones[cam] = [Math.min(start[0], c[0]), Math.min(start[1], c[1]), Math.abs(c[0] - start[0]), Math.abs(c[1] - start[1])];
+    zoneShow(cam);
+  });
+  wrap.addEventListener('pointerup', () => {
+    if (!start) return;
+    start = null;
+    var z = zones[cam];
+    if (!z || z === before || z[2] < 2 || z[3] < 2) { zones[cam] = before; zoneShow(cam); return; } // a tap, not a drag
+    wrap.dataset.drew = '1'; // swallow the click that follows
+    setTimeout(() => delete wrap.dataset.drew, 100);
+    zoneMode(cam, false);
+    zoneResult(cam);
+  });
+  wrap.addEventListener('pointercancel', () => {
+    if (start) { start = null; zones[cam] = before; zoneShow(cam); }
+  });
+});
+window.addEventListener('resize', () => Object.keys(zones).forEach(zoneShow));
 
 function setZoomVal(cam, v) {
   document.getElementById('zv-' + cam).textContent = parseFloat(v).toFixed(1) + 'x';

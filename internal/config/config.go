@@ -154,6 +154,11 @@ type CameraConfig struct {
 	// Zoom is the digital zoom factor (1.0 = full sensor, 2.0 = 2x, etc.).
 	Zoom float64 `yaml:"zoom"`
 
+	// DetectZone limits motion detection to a box in the picture, given as
+	// [left, top, width, height] in percent. Empty = whole picture. It is
+	// relative to the zoomed picture. Photos and videos are not cropped.
+	DetectZone []float64 `yaml:"detect_zone,flow"`
+
 	// Controls holds image quality settings applied to both preview and capture.
 	Controls ImageControls `yaml:"controls"`
 }
@@ -335,6 +340,20 @@ func (c *Config) applyDefaults() {
 	}
 }
 
+func validateZone(z []float64) error {
+	if len(z) == 0 {
+		return nil
+	}
+	if len(z) != 4 {
+		return fmt.Errorf("detect_zone needs 4 numbers: [left, top, width, height] in percent")
+	}
+	// Written so that NaN fails too.
+	if !(z[0] >= 0 && z[1] >= 0 && z[2] >= 1 && z[3] >= 1 && z[0]+z[2] <= 100.01 && z[1]+z[3] <= 100.01) {
+		return fmt.Errorf("detect_zone %v must fit inside the picture (0-100 percent, at least 1 wide and high)", z)
+	}
+	return nil
+}
+
 func (c *Config) Validate() error {
 	if c.OutputDir == "" {
 		return fmt.Errorf("output_dir is required")
@@ -409,6 +428,9 @@ func (c *Config) Validate() error {
 		}
 		if e.CaptureIntervalSecs < 0 {
 			return fmt.Errorf("camera %q: capture_interval_secs must be >= 1", e.Name)
+		}
+		if err := validateZone(e.DetectZone); err != nil {
+			return fmt.Errorf("camera %q: %w", e.Name, err)
 		}
 		if _, _, err := ParseSchedule(e.Schedule); err != nil {
 			return fmt.Errorf("camera %q: %w", e.Name, err)

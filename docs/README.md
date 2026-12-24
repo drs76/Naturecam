@@ -103,6 +103,7 @@ cameras:
     video_height: 1080
 
     zoom: 1.0                    # digital zoom (1.0–model max); adjustable live
+    detect_zone: [30, 20, 40, 50] # watch only this box: left, top, width, height in %; omit = whole picture
 
     schedule: "06:00-21:00"      # optional: HH:MM-HH:MM active window
     enabled: true                # false = start disabled (toggleable at runtime)
@@ -314,6 +315,18 @@ The motion detector works on the Y (luma) plane of the preview JPEG frames:
 - Log output shows `mean_diff` on each motion event — use this to calibrate.
 
 **Cooldown** prevents the camera from re-triggering immediately after a capture. Set higher (e.g. `30`) for busy feeders where you only want one capture per visit.
+
+---
+
+### Detection zone
+
+`detect_zone` limits motion detection to a box, so that moving bushes elsewhere do not trigger captures. Photos and videos still show the full view.
+
+1. On the Setup page, click **Detection zone** and drag a box around the feeder.
+2. Copy the line it shows into the camera's entry on the Config page, and save.
+3. Retune `sensitivity`. The diff is now averaged over the box only, so the same bird scores higher.
+
+The box is relative to the zoomed picture. Draw it again if you change the zoom.
 
 ---
 
