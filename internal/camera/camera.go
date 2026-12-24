@@ -196,7 +196,15 @@ func CaptureStill(cfg *config.Config, opts StillOptions) error {
 	}
 }
 
+// stillWarmupMS is how long rpicam-still settles exposure before the photo.
+// Its default is 5000, long enough for the subject to leave.
+const stillWarmupMS = 1000
+
 func captureStillLibcamera(cfg *config.Config, opts StillOptions) error {
+	return runCmd("rpicam-still", stillLibcameraArgs(cfg, opts)...)
+}
+
+func stillLibcameraArgs(cfg *config.Config, opts StillOptions) []string {
 	args := []string{
 		"--camera", fmt.Sprintf("%d", cfg.Camera.Index),
 		"--width", fmt.Sprintf("%d", opts.Width),
@@ -205,11 +213,13 @@ func captureStillLibcamera(cfg *config.Config, opts StillOptions) error {
 		"-o", opts.OutputPath,
 	}
 	if p, ok := KnownProfiles[cfg.Camera.Model]; ok && p.Autofocus {
+		// Keep the default warm-up: the lens needs time to focus.
 		args = append(args, "--autofocus-mode", "auto")
+	} else {
+		args = append(args, "-t", fmt.Sprintf("%d", stillWarmupMS))
 	}
 	args = append(args, zoomToROI(opts.Zoom)...)
-	args = append(args, libcameraControlArgs(opts.Controls)...)
-	return runCmd("rpicam-still", args...)
+	return append(args, libcameraControlArgs(opts.Controls)...)
 }
 
 func captureStillV4L2(cfg *config.Config, opts StillOptions) error {
@@ -283,7 +293,8 @@ func captureVideoV4L2(cfg *config.Config, opts VideoOptions) (string, error) {
 	if vf := combineVFFilters(ffmpegZoomFilter(opts.Zoom, opts.Width, opts.Height), ffmpegControlsFilter(opts.Controls)); vf != "" {
 		args = append(args, "-vf", vf)
 	}
-	args = append(args, "-y", opts.OutputPath)
+	// Webcams often send 4:2:2 MJPEG; browsers only play 4:2:0 H.264.
+	args = append(args, "-pix_fmt", "yuv420p", "-y", opts.OutputPath)
 	return opts.OutputPath, runCmd("ffmpeg", args...)
 }
 
@@ -311,7 +322,8 @@ func captureVideoMJPEG(cfg *config.Config, opts VideoOptions) (string, error) {
 	if vf := combineVFFilters(ffmpegZoomFilter(opts.Zoom, opts.Width, opts.Height), ffmpegControlsFilter(opts.Controls)); vf != "" {
 		args = append(args, "-vf", vf)
 	}
-	args = append(args, "-y", opts.OutputPath)
+	// Webcams often send 4:2:2 MJPEG; browsers only play 4:2:0 H.264.
+	args = append(args, "-pix_fmt", "yuv420p", "-y", opts.OutputPath)
 	return opts.OutputPath, runCmd("ffmpeg", args...)
 }
 
@@ -319,7 +331,17 @@ func captureVideoMJPEG(cfg *config.Config, opts VideoOptions) (string, error) {
 // Call Stop() to shut it down; Pipe() returns the MJPEG byte stream.
 type PreviewStream struct {
 	pipe    io.ReadCloser
-	cleanup func() // backend-specific teardown (SIGTERM+Wait or HTTP cancel)
+	cleanup func()      // backend-specific teardown (SIGTERM+Wait or HTTP cancel)
+	stderr  *tailBuffer // nil for backends without a subprocess
+}
+
+// ErrorOutput returns the end of the camera tool's error output. Call after
+// Stop, which waits for all output to arrive.
+func (ps *PreviewStream) ErrorOutput() string {
+	if ps.stderr == nil {
+		return ""
+	}
+	return ps.stderr.String()
 }
 
 // Pipe returns the MJPEG byte stream for reading.
@@ -347,6 +369,7 @@ func StartPreviewStream(cfg *config.Config, zoom float64, controls config.ImageC
 
 func startPreviewLibcamera(cfg *config.Config, zoom float64, controls config.ImageControls) (*PreviewStream, error) {
 	args := []string{
+		"--verbose", "0", // errors only; the default logs every frame
 		"--camera", fmt.Sprintf("%d", cfg.Camera.Index),
 		"--codec", "mjpeg",
 		"--width", fmt.Sprintf("%d", cfg.Camera.PreviewWidth),
@@ -413,12 +436,14 @@ func startStreamCmd(name string, args ...string) (*PreviewStream, error) {
 	if err != nil {
 		return nil, fmt.Errorf("stdout pipe: %w", err)
 	}
-	cmd.Stderr = nil
+	stderr := &tailBuffer{max: 2048}
+	cmd.Stderr = stderr
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start %s: %w", name, err)
 	}
 	return &PreviewStream{
-		pipe: pipe,
+		pipe:   pipe,
+		stderr: stderr,
 		cleanup: func() {
 			if cmd.Process != nil {
 				cmd.Process.Signal(syscall.SIGTERM)

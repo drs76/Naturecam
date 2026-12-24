@@ -30,21 +30,21 @@ cameras:
     # trigger_mode: "timed"
     # capture_interval_secs: 30
 
-  - name: "bench"           # USB webcam watching the bird feeder up close
-    model: "usb"
-    backend: "v4l2"
-    device: "/dev/v4l/by-id/usb-Sonix_Technology_Co.__Ltd._USB_2.0_Camera_SN0001-video-index0"
-    schedule: "05:30-20:00"   # daytime — 5:30 am to 8 pm
-    preview_width: 640
-    preview_height: 480
-    framerate: 5
-    preview_quality: 50
-    capture_width: 1280
-    capture_height: 720
-    video_width: 1280
-    video_height: 720
-    zoom: 1.0
-    sensitivity: 9.0
+  #- name: "bench"           # USB webcam watching the bird feeder up close
+  #  model: "usb"
+  #  backend: "v4l2"
+  #  device: "/dev/v4l/by-id/usb-Sonix_Technology_Co.__Ltd._USB_2.0_Camera_SN0001-video-index0"
+  #  schedule: "05:30-20:00"   # daytime — 5:30 am to 8 pm
+  #  preview_width: 640
+  #  preview_height: 480
+  #  framerate: 5
+  #  preview_quality: 50
+  #  capture_width: 1280
+  #  capture_height: 720
+  #  video_width: 1280
+  #  video_height: 720
+  #  zoom: 1.0
+  #  sensitivity: 9.0
 
   #- name: "pizero"
   #  model: "usb"
@@ -75,6 +75,10 @@ cameras:
 
 output_dir: "./captures"
 
+# max_storage_mb: total size limit for captures. When exceeded, the OLDEST
+# captures are deleted automatically. 0 = no limit.
+max_storage_mb: 10240
+
 # capture_mode: photo | video | both
 capture_mode: "both"
 
@@ -94,7 +98,7 @@ capture_interval_secs: 60
 # Only used when trigger_mode is motion.
 sensitivity: 10.0
 
-# cooldown_secs: minimum seconds between captures per camera.
+# cooldown_secs: minimum seconds from the end of one capture to the next.
 # Only used when trigger_mode is motion.
 cooldown_secs: 10
 

@@ -15,6 +15,7 @@ import (
 	"naturecam/internal/config"
 	"naturecam/internal/mjpeg"
 	"naturecam/internal/motion"
+	"naturecam/internal/storage"
 )
 
 type stopReason int
@@ -324,7 +325,7 @@ func (o *Orchestrator) runPreviewCycle(ctx context.Context) error {
 	case stopReasonSchedule:
 		o.logger.Info("outside operating schedule; pausing")
 	case stopReasonPipeEOF:
-		o.logger.Warn("preview stream closed unexpectedly; restarting")
+		o.logger.Warn("preview stream closed unexpectedly; restarting", "output", stream.ErrorOutput())
 		select {
 		case <-time.After(2 * time.Second):
 		case <-ctx.Done():
@@ -410,6 +411,8 @@ func (o *Orchestrator) handleCapture(ctx context.Context) {
 	}
 	o.camLock.Acquire()
 	defer o.camLock.Release()
+	defer o.detector.CaptureDone()
+	defer o.prune()
 
 	timestamp := time.Now().Format("20060102_150405") + "_" + o.cameraName
 	zoom := o.GetZoom()
@@ -423,6 +426,17 @@ func (o *Orchestrator) handleCapture(ctx context.Context) {
 	case config.CaptureModeBoth:
 		o.capturePhoto(ctx, timestamp, captureW, captureH, zoom)
 		o.captureVideo(ctx, timestamp, zoom)
+	}
+}
+
+// prune enforces max_storage_mb by deleting the oldest captures.
+func (o *Orchestrator) prune() {
+	deleted, err := storage.Prune(o.cfg.OutputDir, int64(o.cfg.MaxStorageMB)<<20)
+	if err != nil {
+		o.logger.Error("storage limit cleanup failed", "err", err)
+	}
+	if len(deleted) > 0 {
+		o.logger.Info("storage limit reached; deleted oldest captures", "count", len(deleted))
 	}
 }
 

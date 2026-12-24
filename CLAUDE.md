@@ -38,7 +38,8 @@ internal/camera/            libcamera + V4L2/ffmpeg backends, CameraLock
 internal/mjpeg/             raw MJPEG stream parser (SOI/EOI scanning)
 internal/motion/            Y-plane luma diff motion detector
 internal/capture/           orchestrator: preview → detect → capture → restart
-internal/server/            HTTP gallery + live zoom API
+internal/server/            HTTP gallery + live zoom API, login and request checks
+internal/storage/           capture filenames, thumbnails, storage limit
 config.yaml                 default config (fully commented)
 ```
 
@@ -82,7 +83,9 @@ Each camera gets its own `CameraLock`. CSI and USB cameras run fully in parallel
 ## Key Config Knobs
 
 - `sensitivity` — mean Y-plane diff threshold (0–255); start at `8.0`, raise to reduce false triggers
-- `cooldown_secs` — min seconds between captures (per camera)
+- `cooldown_secs` — min seconds from the end of one capture to the next (per camera)
+- `max_storage_mb` — total capture size limit, oldest deleted first; `0` = no limit
+- `NATURECAM_PASSWORD` (env var, not config) — web login; without it, config editing and deletion are off
 - `zoom` — digital zoom 1.0–model max; also adjustable live via `POST /api/zoom`
 - `capture_mode` — `photo`, `video`, or `both`
 - All global defaults can be overridden per-camera in the `cameras:` list
@@ -107,7 +110,7 @@ Each camera gets its own `CameraLock`. CSI and USB cameras run fully in parallel
 
 **USB camera dropout issue (2026-03-30):** USB cam was crash-looping with `preview stream closed unexpectedly`. Root cause was a hardware fault — kernel reported `usb 1-1-port3: Cannot enable. Maybe the USB cable is bad?` and `unable to enumerate USB device`. Fix: reseat or replace USB cable. When working, `/dev/video2` reappears and the stream recovers automatically.
 
-**Debugging tip:** `startStreamCmd` sets `cmd.Stderr = nil`, so ffmpeg/rpicam errors are swallowed. To diagnose a failing stream, run the command directly:
+**Debugging tip:** when a preview stream dies, the log line `preview stream closed unexpectedly` includes the camera tool's error text in `output=`. To test a camera directly:
 ```bash
 # USB cam preview test
 ffmpeg -f v4l2 -framerate 5 -video_size 640x480 -i /dev/video2 -f mjpeg -q:v 17 -t 3 /dev/null

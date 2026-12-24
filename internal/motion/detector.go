@@ -16,6 +16,10 @@ type MotionEvent struct {
 	MeanDiff   float64 // mean absolute Y-plane difference that triggered detection
 }
 
+// settleTime is how long motion is ignored after a preview starts, while the
+// camera adjusts its exposure and white balance.
+const settleTime = 3 * time.Second
+
 // Detector detects motion by comparing the Y (luma) plane of consecutive
 // JPEG frames. It emits MotionEvents when the mean absolute difference
 // exceeds the configured threshold, subject to a cooldown period.
@@ -23,7 +27,9 @@ type Detector struct {
 	threshold   float64
 	cooldown    time.Duration
 	lastCapture time.Time
-	prevLuma    []uint8 // Y-plane of the previous frame; nil on first frame
+	settle      time.Duration
+	settledAt   time.Time // motion is ignored until then; set on the first frame
+	prevLuma    []uint8   // Y-plane of the previous frame; nil on first frame
 	Events      chan MotionEvent
 	logger      *slog.Logger
 }
@@ -35,6 +41,7 @@ func NewDetector(threshold float64, cooldown time.Duration, logger *slog.Logger)
 	return &Detector{
 		threshold: threshold,
 		cooldown:  cooldown,
+		settle:    settleTime,
 		Events:    make(chan MotionEvent, 1),
 		logger:    logger,
 	}
@@ -44,6 +51,13 @@ func NewDetector(threshold float64, cooldown time.Duration, logger *slog.Logger)
 // Call after the preview stream is restarted to avoid false positives.
 func (d *Detector) Reset() {
 	d.prevLuma = nil
+}
+
+// CaptureDone restarts the cooldown, so that it is measured from the end of a
+// capture. A video can last longer than the cooldown itself. Call from the
+// goroutine that calls ProcessFrame.
+func (d *Detector) CaptureDone() {
+	d.lastCapture = time.Now()
 }
 
 // ProcessFrame decodes a JPEG frame and checks for motion against the
@@ -59,6 +73,7 @@ func (d *Detector) ProcessFrame(jpegData []byte) error {
 
 	if d.prevLuma == nil {
 		d.prevLuma = luma
+		d.settledAt = time.Now().Add(d.settle)
 		return nil
 	}
 
@@ -67,7 +82,7 @@ func (d *Detector) ProcessFrame(jpegData []byte) error {
 
 	d.logger.Debug("frame diff", "mean_diff", fmt.Sprintf("%.2f", diff))
 
-	if diff > d.threshold && time.Since(d.lastCapture) > d.cooldown {
+	if diff > d.threshold && !time.Now().Before(d.settledAt) && time.Since(d.lastCapture) > d.cooldown {
 		d.lastCapture = time.Now()
 		select {
 		case d.Events <- MotionEvent{DetectedAt: d.lastCapture, MeanDiff: diff}:

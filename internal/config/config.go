@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -205,6 +206,10 @@ type Config struct {
 	// a backend set, it is migrated into Cameras as a single entry named "cam0".
 	Camera CameraConfig `yaml:"camera"`
 
+	// MaxStorageMB caps the total size of captures; the oldest are deleted
+	// first. 0 = no limit.
+	MaxStorageMB int `yaml:"max_storage_mb"`
+
 	HTTPAddr  string `yaml:"http_addr"`
 	LogLevel  string `yaml:"log_level"`  // debug, info, warn, error
 	LogFormat string `yaml:"log_format"` // text, json
@@ -350,6 +355,9 @@ func (c *Config) Validate() error {
 	if c.Sensitivity <= 0 {
 		return fmt.Errorf("sensitivity must be > 0")
 	}
+	if c.MaxStorageMB < 0 {
+		return fmt.Errorf("max_storage_mb must be >= 0")
+	}
 	if len(c.Cameras) == 0 {
 		return fmt.Errorf("at least one camera must be configured")
 	}
@@ -369,10 +377,18 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("camera %q: zoom must be >= 1.0", e.Name)
 		}
 		switch e.Backend {
-		case BackendLibcamera, BackendV4L2:
+		case BackendLibcamera:
+		case BackendV4L2:
+			// The device is an ffmpeg input, so do not accept arbitrary paths.
+			if filepath.Clean(e.Device) != e.Device || !strings.HasPrefix(e.Device, "/dev/") {
+				return fmt.Errorf("camera %q: device must be a path under /dev/", e.Name)
+			}
 		case BackendMJPEG:
 			if e.URL == "" {
 				return fmt.Errorf("camera %q: backend mjpeg requires a url", e.Name)
+			}
+			if !strings.HasPrefix(e.URL, "http://") && !strings.HasPrefix(e.URL, "https://") {
+				return fmt.Errorf("camera %q: url must start with http:// or https://", e.Name)
 			}
 		default:
 			return fmt.Errorf("camera %q: backend must be libcamera, v4l2, or mjpeg", e.Name)
