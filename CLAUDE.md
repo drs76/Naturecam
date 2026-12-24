@@ -110,7 +110,7 @@ Each camera gets its own `CameraLock`. CSI and USB cameras run fully in parallel
 
 **USB camera dropout issue (2026-03-30):** USB cam was crash-looping with `preview stream closed unexpectedly`. Root cause was a hardware fault — kernel reported `usb 1-1-port3: Cannot enable. Maybe the USB cable is bad?` and `unable to enumerate USB device`. Fix: reseat or replace USB cable. When working, `/dev/video2` reappears and the stream recovers automatically.
 
-**Debugging tip:** `startStreamCmd` sets `cmd.Stderr = nil`, so ffmpeg/rpicam errors are swallowed. To diagnose a failing stream, run the command directly:
+**Debugging tip:** when a preview stream dies, the log line `preview stream closed unexpectedly` includes the camera tool's error text in `output=`. To test a camera directly:
 ```bash
 # USB cam preview test
 ffmpeg -f v4l2 -framerate 5 -video_size 640x480 -i /dev/video2 -f mjpeg -q:v 17 -t 3 /dev/null

@@ -325,7 +325,7 @@ func (o *Orchestrator) runPreviewCycle(ctx context.Context) error {
 	case stopReasonSchedule:
 		o.logger.Info("outside operating schedule; pausing")
 	case stopReasonPipeEOF:
-		o.logger.Warn("preview stream closed unexpectedly; restarting")
+		o.logger.Warn("preview stream closed unexpectedly; restarting", "output", stream.ErrorOutput())
 		select {
 		case <-time.After(2 * time.Second):
 		case <-ctx.Done():
