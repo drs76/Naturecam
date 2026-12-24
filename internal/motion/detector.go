@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"fmt"
 	"image"
+	"image/color"
 	"image/jpeg"
 	_ "image/jpeg" // register JPEG decoder
 	"log/slog"
+	"math"
 	"time"
 )
 
@@ -20,6 +22,25 @@ type MotionEvent struct {
 // camera adjusts its exposure and white balance.
 const settleTime = 3 * time.Second
 
+// Zone is the part of the picture watched for motion, as percentages of its
+// width and height. The zero value is the whole picture.
+type Zone struct {
+	Left, Top, Width, Height float64
+}
+
+// rect converts the zone to pixels within b. It is never empty for a
+// non-empty b.
+func (z Zone) rect(b image.Rectangle) image.Rectangle {
+	if z == (Zone{}) || b.Empty() {
+		return b
+	}
+	x0 := b.Min.X + min(int(z.Left*float64(b.Dx())/100), b.Dx()-1)
+	y0 := b.Min.Y + min(int(z.Top*float64(b.Dy())/100), b.Dy()-1)
+	x1 := b.Min.X + int(math.Round((z.Left+z.Width)*float64(b.Dx())/100))
+	y1 := b.Min.Y + int(math.Round((z.Top+z.Height)*float64(b.Dy())/100))
+	return image.Rect(x0, y0, max(x1, x0+1), max(y1, y0+1)).Intersect(b)
+}
+
 // Detector detects motion by comparing the Y (luma) plane of consecutive
 // JPEG frames. It emits MotionEvents when the mean absolute difference
 // exceeds the configured threshold, subject to a cooldown period.
@@ -27,6 +48,7 @@ type Detector struct {
 	threshold   float64
 	cooldown    time.Duration
 	lastCapture time.Time
+	zone        Zone
 	settle      time.Duration
 	settledAt   time.Time // motion is ignored until then; set on the first frame
 	prevLuma    []uint8   // Y-plane of the previous frame; nil on first frame
@@ -46,6 +68,9 @@ func NewDetector(threshold float64, cooldown time.Duration, logger *slog.Logger)
 		logger:    logger,
 	}
 }
+
+// SetZone limits detection to part of the picture. Call before ProcessFrame.
+func (d *Detector) SetZone(z Zone) { d.zone = z }
 
 // Reset clears the previous frame so the next ProcessFrame call starts fresh.
 // Call after the preview stream is restarted to avoid false positives.
@@ -69,7 +94,7 @@ func (d *Detector) ProcessFrame(jpegData []byte) error {
 		return fmt.Errorf("decode jpeg: %w", err)
 	}
 
-	luma := extractLuma(img)
+	luma := extractLuma(img, d.zone)
 
 	if d.prevLuma == nil {
 		d.prevLuma = luma
@@ -93,32 +118,26 @@ func (d *Detector) ProcessFrame(jpegData []byte) error {
 	return nil
 }
 
-// extractLuma returns the Y (luma) channel of an image as a []uint8.
-// For *image.YCbCr (standard JPEG decode output) it directly returns the
-// Y slice — O(1), no pixel conversion. Other types fall back to a loop.
-func extractLuma(img image.Image) []uint8 {
-	switch v := img.(type) {
-	case *image.YCbCr:
-		// Direct slice — most efficient path, used for all standard JPEGs.
-		out := make([]byte, len(v.Y))
-		copy(out, v.Y)
-		return out
-	case *image.Gray:
-		out := make([]byte, len(v.Pix))
-		copy(out, v.Pix)
-		return out
-	default:
-		b := img.Bounds()
-		out := make([]uint8, b.Dx()*b.Dy())
-		for y := b.Min.Y; y < b.Max.Y; y++ {
-			for x := b.Min.X; x < b.Max.X; x++ {
-				r, g, bl, _ := img.At(x, y).RGBA()
-				// BT.601 luma coefficients, shifted to uint8.
-				out[(y-b.Min.Y)*b.Dx()+(x-b.Min.X)] = uint8((2126*r + 7152*g + 722*bl) / 10000 >> 8)
+// extractLuma returns the Y (luma) channel of the part of img inside zone.
+// JPEGs normally decode to *image.YCbCr, whose rows are copied directly.
+func extractLuma(img image.Image, zone Zone) []uint8 {
+	r := zone.rect(img.Bounds())
+	out := make([]uint8, 0, r.Dx()*r.Dy())
+	for y := r.Min.Y; y < r.Max.Y; y++ {
+		switch v := img.(type) {
+		case *image.YCbCr:
+			i := v.YOffset(r.Min.X, y)
+			out = append(out, v.Y[i:i+r.Dx()]...)
+		case *image.Gray:
+			i := v.PixOffset(r.Min.X, y)
+			out = append(out, v.Pix[i:i+r.Dx()]...)
+		default:
+			for x := r.Min.X; x < r.Max.X; x++ {
+				out = append(out, color.GrayModel.Convert(img.At(x, y)).(color.Gray).Y)
 			}
 		}
-		return out
 	}
+	return out
 }
 
 // meanAbsDiff computes the mean absolute difference between two luma slices.

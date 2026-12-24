@@ -89,6 +89,10 @@ func run(ctx context.Context, cfgPath string) (reloaded bool, err error) {
 			time.Duration(camCfg.CooldownSecs)*time.Second,
 			logger,
 		)
+		if z := entry.DetectZone; len(z) == 4 {
+			detector.SetZone(motion.Zone{Left: z[0], Top: z[1], Width: z[2], Height: z[3]})
+			logger.Info("detection zone set", "name", entry.Name, "zone", z)
+		}
 		orch := capture.NewOrchestrator(camCfg, entry.Name, camLock, detector, logger)
 		if !entry.IsEnabled() {
 			orch.SetEnabled(false)
