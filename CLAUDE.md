@@ -98,6 +98,9 @@ Each camera gets its own `CameraLock`. CSI and USB cameras run fully in parallel
 - `GET /api/cameras` — JSON list of cameras with current zoom levels
 - `GET /api/zoom` — same as /api/cameras
 - `POST /api/zoom {"camera":"garden","zoom":2.0}` — update zoom for one camera
+- `POST /api/zone {"camera":"garden","zone":[30,20,40,50]}` — set the detection zone (`[]` = whole picture)
+- `GET /api/motion` — live motion score, 10 s peak and threshold per camera
+- Zoom, image controls and zone changes are saved to `config.yaml` (needs `NATURECAM_PASSWORD`)
 - `GET /health` — `{"status":"ok"}`
 
 ## Hardware Notes (this Pi)

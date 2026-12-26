@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html/template"
 	"io"
@@ -13,10 +14,12 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"naturecam/internal/camera"
 	"naturecam/internal/config"
+	"naturecam/internal/motion"
 	"naturecam/internal/storage"
 )
 
@@ -34,6 +37,9 @@ type CameraController interface {
 	IsEnabled() bool
 	SetEnabled(bool)
 	Schedule() string
+	GetZone() []float64
+	SetZone([]float64)
+	MotionStatus() motion.Status
 }
 
 // CaptureInfo describes a single capture file for the JSON API.
@@ -67,6 +73,7 @@ type CameraStatus struct {
 type Server struct {
 	cfg        *config.Config
 	configPath string
+	configMu   sync.Mutex // serialises writes to the config file
 	password   string // empty = no login; config editing and deletion are off
 	logger     *slog.Logger
 	cameras    map[string]CameraController // keyed by camera name
@@ -118,6 +125,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/captures", s.handleAPICaptures)
 	s.mux.HandleFunc("/api/cameras", s.handleAPICameras)
 	s.mux.HandleFunc("/api/zoom", s.handleAPIZoom)
+	s.mux.HandleFunc("/api/zone", s.handleAPIZone)
+	s.mux.HandleFunc("/api/motion", s.handleAPIMotion)
 	s.mux.HandleFunc("/api/focus", s.handleAPIFocus)
 	s.mux.HandleFunc("/api/snapshot", s.handleAPISnapshot)
 	s.mux.HandleFunc("/api/controls", s.handleAPIControls)
@@ -194,10 +203,12 @@ func (s *Server) cameraStatuses() []CameraStatus {
 		nextCaptureSecs := -1.0
 		enabled := true
 		var schedule string
+		zone := e.DetectZone
 		scheduleActive := true
 		if cc, ok := s.cameras[e.Name]; ok {
 			zoom = cc.GetZoom()
 			enabled = cc.IsEnabled()
+			zone = cc.GetZone()
 			schedule = cc.Schedule()
 			if schedule != "" {
 				if sw, ok, _ := config.ParseSchedule(schedule); ok {
@@ -222,7 +233,7 @@ func (s *Server) cameraStatuses() []CameraStatus {
 			CaptureIntervalSecs: camCfg.CaptureIntervalSecs,
 			NextCaptureSecs:     nextCaptureSecs,
 			Enabled:             enabled,
-			DetectZone:          e.DetectZone,
+			DetectZone:          zone,
 			Schedule:            schedule,
 			ScheduleActive:      scheduleActive,
 		})
@@ -383,12 +394,16 @@ func (s *Server) handleAPIZoom(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "unknown camera: "+body.Camera, http.StatusNotFound)
 			return
 		}
+		if limit := s.maxZoom(body.Camera); body.Zoom > limit {
+			http.Error(w, fmt.Sprintf("zoom must be at most %g", limit), http.StatusBadRequest)
+			return
+		}
 		if err := cc.SetZoom(body.Zoom); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"camera": body.Camera, "zoom": body.Zoom})
+		notSaved := s.saveSetting(body.Camera, config.SettingZoom, config.ZoomYAML(body.Zoom))
+		writeApplied(w, map[string]any{"camera": body.Camera, "zoom": body.Zoom}, notSaved)
 
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -561,9 +576,14 @@ func (s *Server) handleAPIControls(w http.ResponseWriter, r *http.Request) {
 			EV:         body.EV,
 			AWB:        body.AWB,
 		}
+		s.keepUnusedControls(body.Camera, &ic, cc.GetControls())
+		if err := ic.Check(); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		cc.SetControls(ic)
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"status": "ok", "camera": body.Camera})
+		notSaved := s.saveSetting(body.Camera, config.SettingControls, ic.YAML())
+		writeApplied(w, map[string]any{"camera": body.Camera}, notSaved)
 
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -658,7 +678,7 @@ func (s *Server) handleConfigEditor(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "cannot read config: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-	data := struct{ Content string }{Content: string(raw)}
+	data := struct{ Content, Tag string }{Content: string(raw), Tag: configTag(raw)}
 	t := template.Must(template.New("config").Parse(configEditorHTML))
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if err := t.Execute(w, data); err != nil {
@@ -679,6 +699,7 @@ func (s *Server) handleAPIConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("ETag", configTag(raw))
 		w.Write(raw)
 
 	case http.MethodPost:
@@ -701,13 +722,19 @@ func (s *Server) handleAPIConfig(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusUnprocessableEntity)
 			return
 		}
-		if err := os.WriteFile(s.configPath, raw, 0644); err != nil {
+		err = s.replaceConfig(raw, r.Header.Get("If-Match"))
+		if errors.Is(err, errConfigChanged) {
+			http.Error(w, err.Error(), http.StatusPreconditionFailed)
+			return
+		}
+		if err != nil {
 			http.Error(w, "write config: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
 		s.logger.Info("config updated via web editor; reloading")
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Connection", "close")
+		w.Header().Set("ETag", configTag(raw))
 		json.NewEncoder(w).Encode(map[string]string{"status": "reloading"})
 		select {
 		case s.reloadCh <- struct{}{}:
@@ -798,7 +825,8 @@ const indexHTML = `<!DOCTYPE html>
     <div class="cam-zoom">
       <label><a href="/setup#cam-{{.Name}}">{{.Name}}</a></label>
       <input type="range" min="1" max="8" step="0.5" value="{{.Zoom}}"
-             oninput="updateZoom('{{.Name}}', this)">
+             oninput="document.getElementById('z-{{.Name}}').textContent = this.value + 'x'"
+             onchange="updateZoom('{{.Name}}', this)">
       <span class="zval" id="z-{{.Name}}">{{.Zoom}}x</span>
       <button class="btn-snap" id="snap-{{.Name}}" onclick="takeSnapshot('{{.Name}}')">Snapshot</button>
       <button class="btn-toggle{{if .Enabled}}{{else}} disabled{{end}}" id="toggle-{{.Name}}" onclick="toggleCamera('{{.Name}}', this)">{{if .Enabled}}● Live{{else}}○ Off{{end}}</button>
@@ -902,7 +930,6 @@ const indexHTML = `<!DOCTYPE html>
   if (Object.keys(countdowns).length > 0) setInterval(tickCountdowns, 1000);
 
   function updateZoom(camName, slider) {
-    document.getElementById('z-' + camName).textContent = slider.value + 'x';
     fetch('/api/zoom', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
@@ -965,9 +992,16 @@ const setupHTML = `<!DOCTYPE html>
   .zone-box { position: absolute; display: none; border: 2px solid #fd4; box-shadow: 0 0 0 1px #000; pointer-events: none; }
   .btn-zone { background: #4a4420; color: #fd4; }
   .btn-zone:hover { background: #6a6230; }
+  .motion-row { display: flex; align-items: center; gap: 0.6rem; padding: 0.6rem 1rem 0; font-size: 0.75rem; color: #aaa; }
+  .motion-bar { position: relative; flex: 1; min-width: 80px; height: 10px; background: #111; border-radius: 5px; overflow: hidden; }
+  .motion-fill { position: absolute; inset: 0 auto 0 0; width: 0; background: #4a8; }
+  .motion-fill.over { background: #fa6; }
+  .motion-peak, .motion-limit { position: absolute; top: 0; bottom: 0; width: 2px; background: #eee; }
+  .motion-limit { background: #f55; }
+  .motion-text { font-variant-numeric: tabular-nums; min-width: 17rem; }
+  .zone-out .btn { margin-right: 0.4rem; }
   .zone-out { font-size: 0.78rem; color: #ccc; padding: 0 1rem 0.75rem; }
   .zone-out:empty { display: none; }
-  .zone-out code { display: block; margin-top: 0.3rem; padding: 0.4rem 0.6rem; background: #111; color: #fd4; border-radius: 4px; user-select: all; }
   .cam-preview .fs-hint { position: absolute; bottom: 6px; right: 8px; font-size: 0.7rem; color: #666; pointer-events: none; opacity: 0; transition: opacity 0.2s; }
   .cam-preview:hover .fs-hint { opacity: 1; }
   .cam-controls { padding: 0.8rem 1rem; display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap; }
@@ -1036,6 +1070,13 @@ const setupHTML = `<!DOCTYPE html>
       <div class="zone-box" id="zone-{{.Name}}"></div>
       <span class="fs-hint">click to expand</span>
     </div>
+    {{if ne .TriggerMode "timed"}}
+    <div class="motion-row" title="Red line: score that triggers a capture (sensitivity). White line: highest score of the last 10 seconds.">
+      <span>Motion</span>
+      <div class="motion-bar"><div class="motion-fill" id="mf-{{.Name}}"></div><div class="motion-peak" id="mp-{{.Name}}"></div><div class="motion-limit" id="ml-{{.Name}}"></div></div>
+      <span class="motion-text" id="mt-{{.Name}}">—</span>
+    </div>
+    {{end}}
     <div class="cam-controls">
       <div class="zoom-row">
         <label>Zoom</label>
@@ -1186,7 +1227,8 @@ document.addEventListener('keydown', e => { if (e.key === 'Escape' && fsCam) clo
 document.addEventListener('fullscreenchange', () => { if (!document.fullscreenElement && fsCam) closeFS(); });
 
 // ---- Detection zone ----
-var zones = {};      // cam → [left, top, width, height] in percent
+var zones = {};      // cam → [left, top, width, height] in percent, as shown
+var savedZones = {}; // cam → zone in use on the server
 var zoneDrawing = ''; // camera being drawn on
 // Area of the preview box covered by the picture (object-fit: contain).
 function picRect(cam) {
@@ -1217,21 +1259,70 @@ function zoneMode(cam, on) {
   document.getElementById('zb-' + cam).textContent = on ? 'Cancel' : 'Detection zone';
 }
 function zoneDraw(cam) {
-  if (zoneDrawing === cam) { zoneMode(cam, false); document.getElementById('zo-' + cam).textContent = ''; return; }
-  if (zoneDrawing) zoneMode(zoneDrawing, false);
+  if (zoneDrawing === cam) { zoneRevert(cam, ''); return; }
+  if (zoneDrawing) zoneRevert(zoneDrawing, '');
   zoneMode(cam, true);
-  document.getElementById('zo-' + cam).textContent = 'Drag a box around the feeder on the picture above.';
+  zoneMsg(cam, 'Drag a box around the feeder on the picture above. ',
+    savedZones[cam] ? [['Remove zone', () => zoneSave(cam, [])]] : []);
+}
+// Show a message with optional [label, handler] buttons in front of it.
+function zoneMsg(cam, text, buttons) {
+  var out = document.getElementById('zo-' + cam);
+  out.textContent = '';
+  (buttons || []).forEach(b => {
+    var el = document.createElement('button');
+    el.className = 'btn btn-zone'; el.textContent = b[0]; el.onclick = b[1];
+    out.appendChild(el);
+  });
+  out.appendChild(document.createTextNode(text));
+}
+function zoneRevert(cam, text) {
+  zoneMode(cam, false);
+  zones[cam] = savedZones[cam];
+  zoneShow(cam);
+  zoneMsg(cam, text);
 }
 function zoneResult(cam) {
-  var out = document.getElementById('zo-' + cam), code = document.createElement('code');
-  code.textContent = '    detect_zone: [' + zones[cam].join(', ') + ']';
-  out.textContent = 'Not saved yet. On the Config page, put this line under "' + cam + '", in line with its other settings (replace any existing detect_zone):';
-  out.appendChild(code);
+  zoneMsg(cam, 'Not saved yet.', [['Save zone', () => zoneSave(cam, zones[cam])], ['Discard', () => zoneRevert(cam, '')]]);
 }
+function zoneSave(cam, zone) {
+  zoneMsg(cam, 'Saving...');
+  postSetting('/api/zone', {camera: cam, zone: zone}).then(note => {
+    savedZones[cam] = zone.length ? zone : undefined;
+    zoneRevert(cam, (zone.length ? 'Zone set' : 'Zone removed') + note);
+  }).catch(e => zoneRevert(cam, 'Zone not changed: ' + e.message));
+}
+// POST a camera setting. Resolves to a note saying whether it was also saved.
+function postSetting(url, body) {
+  return fetch(url, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(body)
+  }).then(r => r.ok ? r.json() : r.text().then(t => { throw new Error(t.trim()); }))
+    .then(d => d.saved ? ' and saved.' : ' until the next restart. Not saved: ' + d.save_error);
+}
+// ---- Live motion score ----
+function pollMotion() {
+  if (document.hidden) return;
+  fetch('/api/motion').then(r => r.json()).then(all => Object.keys(all).forEach(cam => {
+    var text = document.getElementById('mt-' + cam), m = all[cam];
+    if (!text) return;
+    var top = Math.max(m.threshold * 2, m.peak), pct = v => Math.min(100, v * 100 / top) + '%';
+    var fill = document.getElementById('mf-' + cam);
+    fill.style.width = m.live ? pct(m.score) : '0';
+    fill.classList.toggle('over', m.score > m.threshold);
+    document.getElementById('mp-' + cam).style.left = pct(m.peak);
+    document.getElementById('ml-' + cam).style.left = pct(m.threshold);
+    text.textContent = m.live
+      ? 'now ' + m.score.toFixed(1) + ' · peak ' + m.peak.toFixed(1) + ' · triggers above ' + m.threshold
+      : 'paused (starting, capturing or off) · peak ' + m.peak.toFixed(1);
+  })).catch(() => {});
+}
+setInterval(pollMotion, 500);
 document.querySelectorAll('.cam-preview').forEach(wrap => {
   var cam = wrap.id.replace('wrap-', ''), start = null, before;
   var saved = wrap.dataset.zone.trim();
-  if (saved) zones[cam] = saved.split(' ').map(Number);
+  if (saved) zones[cam] = savedZones[cam] = saved.split(' ').map(Number);
   var img = wrap.querySelector('img');
   img.draggable = false;
   img.addEventListener('load', () => zoneShow(cam));
@@ -1274,14 +1365,10 @@ function setZoomVal(cam, v) {
 }
 function applyZoom(cam, v) {
   const st = document.getElementById('st-' + cam);
-  fetch('/api/zoom', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({camera: cam, zoom: parseFloat(v)})
-  }).then(r => {
-    st.textContent = r.ok ? 'Zoom updated — stream restarting...' : '';
-    r.ok && setTimeout(() => st.textContent = '', 3000);
-  }).catch(() => st.textContent = 'Network error');
+  postSetting('/api/zoom', {camera: cam, zoom: parseFloat(v)}).then(note => {
+    st.textContent = 'Zoom set' + note + (savedZones[cam] ? ' Check that the detection zone still fits.' : '');
+    setTimeout(() => st.textContent = '', 8000);
+  }).catch(e => st.textContent = 'Zoom not changed: ' + e.message);
 }
 function triggerAF(cam) {
   const btn = document.getElementById('af-' + cam);
@@ -1333,14 +1420,10 @@ function icApply(cam) {
   var awbEl = document.getElementById('ic-awb-' + cam);
   if (awbEl) body['awb'] = awbEl.value;
 
-  fetch('/api/controls', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify(body)
-  }).then(r => {
-    st.textContent = r.ok ? 'Controls updated — stream restarting...' : 'Error applying controls';
-    setTimeout(() => st.textContent = '', 3000);
-  }).catch(() => { st.textContent = 'Network error'; setTimeout(() => st.textContent = '', 3000); });
+  postSetting('/api/controls', body).then(note => {
+    st.textContent = 'Image settings applied' + note;
+    setTimeout(() => st.textContent = '', 5000);
+  }).catch(e => st.textContent = 'Image settings not changed: ' + e.message);
 }
 function icReset(cam, backend) {
   ['brightness'].forEach(f => {
@@ -1837,19 +1920,20 @@ const configEditorHTML = `<!DOCTYPE html>
   <span id="status"></span>
 </div>
 <div class="editor-wrap">
-  <textarea id="editor" spellcheck="false">{{.Content}}</textarea>
+  <textarea id="editor" spellcheck="false" autocomplete="off" data-tag="{{.Tag}}">{{.Content}}</textarea>
 </div>
 <script>
 function saveConfig() {
   const btn = document.getElementById('save-btn');
   const status = document.getElementById('status');
-  const yaml = document.getElementById('editor').value;
+  const editor = document.getElementById('editor');
+  const yaml = editor.value;
   btn.disabled = true;
   status.className = '';
   status.textContent = 'Saving\u2026';
   fetch('/api/config', {
     method: 'POST',
-    headers: {'Content-Type': 'text/plain'},
+    headers: {'Content-Type': 'text/plain', 'If-Match': editor.dataset.tag},
     body: yaml,
   }).then(async r => {
     const text = await r.text();
@@ -1858,6 +1942,7 @@ function saveConfig() {
       status.textContent = text.trim();
       btn.disabled = false;
     } else {
+      editor.dataset.tag = r.headers.get('ETag') || '';
       status.className = 'restarting';
       status.textContent = 'Saved \u2014 reloading\u2026';
       const deadline = Date.now() + 30000;

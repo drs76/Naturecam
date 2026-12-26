@@ -79,6 +79,7 @@ type Orchestrator struct {
 	zoomBits         atomic.Uint64                    // float64 stored as bit pattern
 	timerStartAt     atomic.Int64                     // unix nano when current timed interval started; 0 if not running
 	controls         atomic.Pointer[config.ImageControls]
+	zone             atomic.Pointer[[]float64] // detection zone in percent; empty = whole picture
 	enabled          atomic.Bool
 	schedule         *config.ScheduleWindow // nil = no schedule (always active)
 	restartPreviewCh chan struct{}
@@ -110,6 +111,8 @@ func NewOrchestrator(cfg *config.Config, cameraName string, camLock *camera.Came
 	o.zoomBits.Store(math.Float64bits(cfg.Camera.Zoom))
 	ic := cfg.Camera.Controls
 	o.controls.Store(&ic)
+	zone := cfg.Camera.DetectZone
+	o.zone.Store(&zone)
 	return o
 }
 
@@ -148,6 +151,22 @@ func (o *Orchestrator) SetControls(ic config.ImageControls) {
 	default:
 	}
 }
+
+// GetZone returns the detection zone; empty means the whole picture.
+func (o *Orchestrator) GetZone() []float64 { return *o.zone.Load() }
+
+// SetZone changes the detection zone and restarts the preview to apply it.
+// zone must have passed config.ValidateZone.
+func (o *Orchestrator) SetZone(zone []float64) {
+	o.zone.Store(&zone)
+	select {
+	case o.restartPreviewCh <- struct{}{}:
+	default:
+	}
+}
+
+// MotionStatus returns recent motion scores.
+func (o *Orchestrator) MotionStatus() motion.Status { return o.detector.Status() }
 
 // Subscribe registers an HTTP streaming subscriber to receive preview frames.
 func (o *Orchestrator) Subscribe() chan []byte { return o.broadcaster.Subscribe() }
@@ -266,7 +285,12 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 func (o *Orchestrator) runPreviewCycle(ctx context.Context) error {
 	zoom := o.GetZoom()
 	controls := o.GetControls()
-	o.logger.Info("starting preview stream", "zoom", zoom, "backend", o.cfg.Camera.Backend)
+	var zone motion.Zone
+	if z := o.GetZone(); len(z) == 4 {
+		zone = motion.Zone{Left: z[0], Top: z[1], Width: z[2], Height: z[3]}
+	}
+	o.detector.SetZone(zone)
+	o.logger.Info("starting preview stream", "zoom", zoom, "zone", o.GetZone(), "backend", o.cfg.Camera.Backend)
 
 	stream, err := camera.StartPreviewStream(o.cfg, zoom, controls)
 	if err != nil {

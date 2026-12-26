@@ -24,7 +24,7 @@ cameras:
     video_height: 1080
     zoom: 1.0
     # Watch only part of the picture for motion: [left, top, width, height] in
-    # percent. Draw the box on the Setup page to get this line. Photos and
+    # percent. Easiest to draw and save on the Setup page. Photos and
     # videos still show the full view. Retune sensitivity after changing it.
     # detect_zone: [30, 20, 40, 50]
     # Per-camera overrides (uncomment to override the global defaults below):
