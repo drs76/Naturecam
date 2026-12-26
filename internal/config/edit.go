@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"gopkg.in/yaml.v3"
 )
@@ -155,6 +156,11 @@ func WriteFile(path string, data []byte) error {
 	}
 	defer os.Remove(tmp.Name())
 	_, err = tmp.Write(data)
+	// Keep the owner, so that a daemon running as root does not lock the user
+	// out of the file. Only root can do this; for others it is best effort.
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		_ = tmp.Chown(int(st.Uid), int(st.Gid))
+	}
 	if err == nil {
 		err = tmp.Chmod(info.Mode().Perm())
 	}

@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html/template"
 	"io"
@@ -575,6 +576,7 @@ func (s *Server) handleAPIControls(w http.ResponseWriter, r *http.Request) {
 			EV:         body.EV,
 			AWB:        body.AWB,
 		}
+		s.keepUnusedControls(body.Camera, &ic, cc.GetControls())
 		if err := ic.Check(); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
@@ -676,7 +678,7 @@ func (s *Server) handleConfigEditor(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "cannot read config: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-	data := struct{ Content string }{Content: string(raw)}
+	data := struct{ Content, Tag string }{Content: string(raw), Tag: configTag(raw)}
 	t := template.Must(template.New("config").Parse(configEditorHTML))
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if err := t.Execute(w, data); err != nil {
@@ -697,6 +699,7 @@ func (s *Server) handleAPIConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("ETag", configTag(raw))
 		w.Write(raw)
 
 	case http.MethodPost:
@@ -719,9 +722,11 @@ func (s *Server) handleAPIConfig(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusUnprocessableEntity)
 			return
 		}
-		s.configMu.Lock()
-		err = config.WriteFile(s.configPath, raw)
-		s.configMu.Unlock()
+		err = s.replaceConfig(raw, r.Header.Get("If-Match"))
+		if errors.Is(err, errConfigChanged) {
+			http.Error(w, err.Error(), http.StatusPreconditionFailed)
+			return
+		}
 		if err != nil {
 			http.Error(w, "write config: "+err.Error(), http.StatusInternalServerError)
 			return
@@ -729,6 +734,7 @@ func (s *Server) handleAPIConfig(w http.ResponseWriter, r *http.Request) {
 		s.logger.Info("config updated via web editor; reloading")
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Connection", "close")
+		w.Header().Set("ETag", configTag(raw))
 		json.NewEncoder(w).Encode(map[string]string{"status": "reloading"})
 		select {
 		case s.reloadCh <- struct{}{}:
@@ -1914,19 +1920,20 @@ const configEditorHTML = `<!DOCTYPE html>
   <span id="status"></span>
 </div>
 <div class="editor-wrap">
-  <textarea id="editor" spellcheck="false">{{.Content}}</textarea>
+  <textarea id="editor" spellcheck="false" autocomplete="off" data-tag="{{.Tag}}">{{.Content}}</textarea>
 </div>
 <script>
 function saveConfig() {
   const btn = document.getElementById('save-btn');
   const status = document.getElementById('status');
-  const yaml = document.getElementById('editor').value;
+  const editor = document.getElementById('editor');
+  const yaml = editor.value;
   btn.disabled = true;
   status.className = '';
   status.textContent = 'Saving\u2026';
   fetch('/api/config', {
     method: 'POST',
-    headers: {'Content-Type': 'text/plain'},
+    headers: {'Content-Type': 'text/plain', 'If-Match': editor.dataset.tag},
     body: yaml,
   }).then(async r => {
     const text = await r.text();
@@ -1935,6 +1942,7 @@ function saveConfig() {
       status.textContent = text.trim();
       btn.disabled = false;
     } else {
+      editor.dataset.tag = r.headers.get('ETag') || '';
       status.className = 'restarting';
       status.textContent = 'Saved \u2014 reloading\u2026';
       const deadline = Date.now() + 30000;

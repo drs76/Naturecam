@@ -1,7 +1,10 @@
 package server
 
 import (
+	"crypto/sha256"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"os"
 
@@ -9,6 +12,8 @@ import (
 	"naturecam/internal/config"
 	"naturecam/internal/motion"
 )
+
+var errConfigChanged = errors.New("not saved: the config file has changed since this page was opened. Copy your edits, reload the page and make them again")
 
 // maxZoom returns the zoom limit for a configured camera. The web sliders go
 // up to 8 for every model.
@@ -44,6 +49,52 @@ func (s *Server) saveSetting(cam string, key config.CameraSetting, value string)
 	}
 	s.logger.Info("setting saved", "camera", cam, "setting", key, "value", value)
 	return ""
+}
+
+// configTag identifies a version of the config file, as an HTTP ETag.
+func configTag(raw []byte) string {
+	return fmt.Sprintf(`"%x"`, sha256.Sum256(raw))
+}
+
+// replaceConfig writes a whole new config file. If tag is not empty and the
+// file is no longer the version it names, nothing is written and it returns
+// errConfigChanged.
+func (s *Server) replaceConfig(raw []byte, tag string) error {
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+	if tag != "" {
+		current, err := os.ReadFile(s.configPath)
+		if err != nil {
+			return err
+		}
+		if configTag(current) != tag {
+			return errConfigChanged
+		}
+	}
+	return config.WriteFile(s.configPath, raw)
+}
+
+// keepUnusedControls fills in the libcamera-only controls that a request for
+// another kind of camera left out. The Setup page does not show them for those
+// cameras, so saving must not drop them from the config file.
+func (s *Server) keepUnusedControls(name string, ic *config.ImageControls, current config.ImageControls) {
+	for _, e := range s.cfg.Cameras {
+		if e.Name == name && e.Backend == config.BackendLibcamera {
+			return
+		}
+	}
+	if ic.ShutterUS == nil {
+		ic.ShutterUS = current.ShutterUS
+	}
+	if ic.Gain == nil {
+		ic.Gain = current.Gain
+	}
+	if ic.EV == nil {
+		ic.EV = current.EV
+	}
+	if ic.AWB == "" {
+		ic.AWB = current.AWB
+	}
 }
 
 // writeApplied reports a change that is live, and whether it was also saved.

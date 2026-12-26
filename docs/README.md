@@ -435,7 +435,7 @@ All endpoints return JSON unless noted. POST bodies are JSON.
 }
 ```
 
-An omitted field returns to its default. Send every value you want to keep.
+An omitted field returns to its default. Send every value you want to keep. The exception is `shutter_us`, `gain`, `ev` and `awb` on a camera that is not `libcamera`: it does not use them, so omitted ones stay as they are.
 
 ### Saved settings
 
@@ -484,7 +484,7 @@ Response:
 
 ### Config
 
-**`GET /api/config`** — returns the raw `config.yaml` content as `text/plain`.
+**`GET /api/config`** — returns the raw `config.yaml` content as `text/plain`, with an `ETag` header that identifies this version of the file.
 
 **`POST /api/config`** — validate and apply a new config.
 
@@ -495,6 +495,8 @@ Body: raw YAML text (not JSON). On success triggers an in-process reload and ret
 ```
 
 On validation failure returns HTTP 422 with the error message as plain text.
+
+To avoid overwriting someone else's change, send the `ETag` value back in an `If-Match` header. If the file has changed since, nothing is saved and the response is HTTP 412. Without the header the file is always replaced.
 
 ### Health
 

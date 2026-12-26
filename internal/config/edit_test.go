@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -120,5 +121,30 @@ func TestWriteFileKeepsMode(t *testing.T) {
 	left, _ := os.ReadDir(dir)
 	if string(b) != "new" || info.Mode().Perm() != 0600 || len(left) != 1 {
 		t.Errorf("%q %v %d files", b, info.Mode(), len(left))
+	}
+}
+
+// Changing to another group the user belongs to needs no root, so it stands in
+// for a root daemon writing a file owned by someone else.
+func TestWriteFileKeepsOwner(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "c.yaml")
+	os.WriteFile(p, []byte("old"), 0600)
+	gids, _ := os.Getgroups()
+	gid := -1
+	for _, g := range gids {
+		if g != os.Getegid() && os.Chown(p, -1, g) == nil {
+			gid = g
+			break
+		}
+	}
+	if gid < 0 {
+		t.Skip("needs a second group")
+	}
+	if err := WriteFile(p, []byte("new")); err != nil {
+		t.Fatal(err)
+	}
+	info, _ := os.Stat(p)
+	if got := int(info.Sys().(*syscall.Stat_t).Gid); got != gid {
+		t.Errorf("group %d, want %d", got, gid)
 	}
 }
